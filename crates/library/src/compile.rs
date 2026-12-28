@@ -224,7 +224,9 @@ pub fn compile(toolchain: &Toolchain, stamp: Stamp, source: &Path, folder: &Path
         made.push(build.one("wii_counts", &source, "rlib", &[])?);
         // What counts: Rust's linking adds it, and this one is made without it.
         let mut list = std::fs::read_dir(toolchain.libraries().join("lib"))?.flatten().map(|f| f.path());
-        let counter = list.find(|f| f.file_name().is_some_and(|name| name.to_string_lossy().starts_with("libprofiler_builtins-")));
+        let counter = list.find(|f| {
+            f.extension().is_some_and(|kind| kind == "rlib") && f.file_stem().is_some_and(|name| name.to_string_lossy().starts_with("libprofiler_builtins-"))
+        });
         made.push(counter.ok_or("this compiler cannot count what runs")?);
     }
 
