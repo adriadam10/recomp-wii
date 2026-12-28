@@ -35,6 +35,11 @@ impl Stamp {
         Stamp(hash)
     }
 
+    /// The stamp when the library is also made from `bytes`, which are no text: the profile it is compiled with.
+    pub fn with(self, bytes: &[u8]) -> Stamp {
+        Stamp(bytes.iter().fold(self.0, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)))
+    }
+
     /// The library's file in `folder`, where only libraries of this game are. The same name on every system: none minds
     /// the ending.
     pub fn library(self, folder: &Path) -> PathBuf {
@@ -91,5 +96,6 @@ mod tests {
         assert_eq!(Stamp::of(&["a\nb"]), Stamp::of(&["a\r\nb"]));
         assert_ne!(Stamp::of(&["a", "b"]), Stamp::of(&["ab"]));
         assert_ne!(Stamp::of(&["a"]), Stamp::of(&["b"]));
+        assert_ne!(Stamp::of(&["a"]).with(b"b"), Stamp::of(&["a"]).with(b"c"));
     }
 }

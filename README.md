@@ -33,7 +33,7 @@ Linux and Windows are what is tested. FaceShip's code for macOS and Android is k
 Take the crates by tag, all with the same one:
 
 ```toml
-wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.1.0" }
+wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.2.0" }
 ```
 
 1. First thing in `main`, say what the game is: `wii_game::set(Game { … })`.
@@ -42,7 +42,10 @@ wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.1.0" }
 3. Compile the result with `wii_library::compile::compile`, under a `Stamp` of the configuration and of the source that decides what is
    translated. At each start, `wii_library::open`.
 4. Copy [.cargo/config.toml](.cargo/config.toml): the program and the library are compiled for the same processor.
-5. The menu while playing is the port's own, by `wii_render::pause::set_pause_menu`; without one, it is FaceShip's.
+5. If the port wants its game faster, a profile: which functions run, from a few games played with a library made with `Profile::Count`
+   and put together by `llvm-profdata merge --sparse`. In the program as an `.xz`, given to the compiler by `Profile::unpack` and to the
+   stamp by `Stamp::with`. In lo12-recomp the game's code takes from 4 to 18 % fewer cycles with it, by event; its `tools/train.sh` is the example.
+6. The menu while playing is the port's own, by `wii_render::pause::set_pause_menu`; without one, it is FaceShip's.
 
 lo12-recomp is a whole example. What only *Super Mario Galaxy 2* has is behind the feature `galaxy2` of `input`, `look`, `presence` and
 `render`, which is off.

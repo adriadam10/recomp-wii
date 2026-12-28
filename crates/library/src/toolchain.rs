@@ -47,7 +47,7 @@ pub fn get(folder: &Path, progress: &dyn Fn(f32)) -> Result<Toolchain> {
         }
         std::fs::rename(&partial, &sysroot)?;
     }
-    Ok(Toolchain { sysroot, version: format!("rustc {VERSION}"), wrapper: None })
+    Ok(Toolchain { sysroot, version: format!("rustc {VERSION}"), wrapper: None, profile: None })
 }
 
 /// Removes what [`get`] left in `folder`.

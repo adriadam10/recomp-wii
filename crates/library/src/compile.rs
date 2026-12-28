@@ -5,6 +5,7 @@
 //! the game has more.) What is compiled stays until the library is made, so a set-up cut short goes on where it was.
 
 use crate::{EXPORT, Result, Stamp};
+use liblzma::read::XzDecoder;
 use wii_recomp::codegen::LIBRARY;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,61 @@ pub struct Toolchain {
     pub version: String,
     /// Run before the compiler with its command line, as cargo's `RUSTC_WRAPPER`: a compile cache.
     pub wrapper: Option<OsString>,
+    pub profile: Option<Profile>,
 }
+
+/// Which functions and branches of the game run, for the compiler to put together what does and keep the rest away.
+#[derive(Clone, Debug)]
+pub enum Profile {
+    /// Makes a library that counts them, and writes the counts every few seconds (`LLVM_PROFILE_FILE` says where). Not on Windows.
+    Count,
+    /// The counts of some runs, put together by `llvm-profdata merge`.
+    Use(PathBuf),
+}
+
+impl Profile {
+    /// The counts that a port has in its program, as an `.xz` file: left in `folder`, for the compiler to read.
+    pub fn unpack(xz: &[u8], folder: &Path) -> Result<Profile> {
+        let file = folder.join("game.profdata");
+        std::io::copy(&mut XzDecoder::new(xz), &mut std::fs::File::create(&file)?)?;
+        Ok(Profile::Use(file))
+    }
+}
+
+/// Writes the counts from a thread of its own. LLVM's way is as the program ends, and it ends with `_exit`, which runs nothing.
+const COUNTS: &str = r#"#![no_std]
+use core::ffi::{c_char, c_void};
+unsafe extern "C" {
+    fn __llvm_profile_initialize_file();
+    fn __llvm_profile_get_filename() -> *const c_char;
+    fn __llvm_profile_write_file() -> i32;
+    fn pthread_create(thread: *mut usize, how: *const c_void, run: extern "C" fn(*mut c_void) -> *mut c_void, with: *mut c_void) -> i32;
+    fn sleep(seconds: u32) -> u32;
+    fn unlink(path: *const c_char) -> i32;
+}
+extern "C" fn write(_: *mut c_void) -> *mut c_void {
+    loop {
+        unsafe {
+            sleep(1);
+            // (it writes after what the file has: 800 MB a minute of copies)
+            unlink(__llvm_profile_get_filename());
+            __llvm_profile_write_file();
+            sleep(2);
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn wii_counts() {
+    let mut thread = 0;
+    unsafe {
+        __llvm_profile_initialize_file();
+        pthread_create(&mut thread, core::ptr::null(), write, core::ptr::null_mut());
+    }
+}
+#[used]
+#[unsafe(link_section = ".init_array")]
+static AT_THE_START: extern "C" fn() = wii_counts;
+"#;
 
 /// The system the program is for, as the Rust compiler calls it.
 pub const TARGET: &str = if cfg!(windows) {
@@ -70,7 +125,7 @@ impl Toolchain {
         if release(&version)? < OLDEST {
             return None;
         }
-        let toolchain = Toolchain { sysroot: ask(&["--print", "sysroot"])?.into(), version, wrapper: None };
+        let toolchain = Toolchain { sysroot: ask(&["--print", "sysroot"])?.into(), version, wrapper: None, profile: None };
         toolchain.whole().then_some(toolchain)
     }
 
@@ -93,6 +148,11 @@ impl Toolchain {
         command.args(["-C", "codegen-units=1"]); // (11-20 % less CPU time: the pieces are small, and run side by side)
         // A panic in it ends the program (`wii_runtime::shared`).
         command.args(["-C", &format!("target-cpu={CPU}"), "-C", "panic=abort", "-C", "force-unwind-tables=yes"]);
+        match &self.profile {
+            Some(Profile::Count) => drop(command.arg("-Cprofile-generate")),
+            Some(Profile::Use(file)) => drop(command.arg(joined("-Cprofile-use=", file))),
+            None => {}
+        }
         command
     }
 
@@ -158,6 +218,15 @@ pub fn compile(toolchain: &Toolchain, stamp: Stamp, source: &Path, folder: &Path
     }
     let mut made = made.into_inner().unwrap();
     made.sort();
+    if matches!(toolchain.profile, Some(Profile::Count)) {
+        let source = objects.join("counts.rs");
+        std::fs::write(&source, COUNTS)?;
+        made.push(build.one("wii_counts", &source, "rlib", &[])?);
+        // What counts: Rust's linking adds it, and this one is made without it.
+        let mut list = std::fs::read_dir(toolchain.libraries().join("lib"))?.flatten().map(|f| f.path());
+        let counter = list.find(|f| f.file_name().is_some_and(|name| name.to_string_lossy().starts_with("libprofiler_builtins-")));
+        made.push(counter.ok_or("this compiler cannot count what runs")?);
+    }
 
     let (partial, library) = (objects.join("library"), stamp.library(folder));
     link(toolchain, &objects, &tables, &made, &partial)?;
@@ -204,6 +273,9 @@ fn link(toolchain: &Toolchain, objects: &Path, tables: &Path, parts: &[PathBuf],
     // In a file: a Windows command line has no room for them.
     let mut arguments: Vec<OsString> = ["-shared", "--gc-sections", "-u", EXPORT, "-o"].map(Into::into).into();
     arguments.push(out.into());
+    if matches!(toolchain.profile, Some(Profile::Count)) {
+        arguments.extend(["-u", "wii_counts"].map(Into::into));
+    }
     if cfg!(windows) {
         let exports = objects.join("exports.def");
         std::fs::write(&exports, format!("EXPORTS\n{EXPORT}\n"))?;
@@ -214,6 +286,8 @@ fn link(toolchain: &Toolchain, objects: &Path, tables: &Path, parts: &[PathBuf],
         let exports = objects.join("exports.txt");
         std::fs::write(&exports, format!("{{ global: {EXPORT}; local: *; }};\n"))?;
         arguments.extend(["--eh-frame-hdr", "-z", "relro", "-z", "now"].map(Into::into));
+        // What a profile says that runs most, together.
+        arguments.extend(["-z", "keep-text-section-prefix"].map(Into::into));
         arguments.push(joined("--version-script=", &exports));
     }
     arguments.push("--start-group".into());
