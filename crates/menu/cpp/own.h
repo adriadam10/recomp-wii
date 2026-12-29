@@ -34,5 +34,5 @@ struct wii_menu_own {
 
 const wii_menu_own &Own();
 rmenu::Lang GameLanguage(const std::string &settings);  // as the settings file says, else the system's
-rmenu::Look GameLook(rmenu::Lang lang);                 // it adds the port's words too, in that language
+rmenu::Look GameLook(rmenu::Lang lang);                 // it sets the menu's language too
 void AddCommonWords();                                  // words.cpp

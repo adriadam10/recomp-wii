@@ -11,7 +11,8 @@ use crate::{Result, Stamp, compile, toolchain};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
-use wii_disc::{DiscHeader, Error, extract_opened, load_key_file, open_image};
+pub use wii_disc::DiscHeader;
+use wii_disc::{Error, extract_opened, load_key_file, open_image};
 
 /// What of the set-up is the port's.
 pub struct Port<'a> {
