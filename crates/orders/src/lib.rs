@@ -17,8 +17,9 @@
 //!   is one.
 //! - `where`, `where PART`: the classes that have an object now, those with `Task` in their name or `PART`, how many each has,
 //!   and where the first ones are.
-//! - `second` and buttons or a place (`second A 60`, `second 0.5/0.7`): the same with a second player's remote, connected
-//!   from the first of them until `second gone`. `shaking on`, `shaking off`: the remote is shaken all along.
+//! - `hold B`: that is held from then on, whatever is done meanwhile (`shake`, a `shot`...), until another `hold`, or `hold off`.
+//! - `second` and any of those but typing (`second A 60`, `second 0.5/0.7`, `second hold B`): the same with a second player's
+//!   remote, connected from the first of them until `second gone`. `shaking on`, `shaking off`: the remote is shaken all along.
 //! - `shot PATH`: a picture of the game, as a PNG. `draws FOLDER`: what it is drawn with (draws.rs).
 //! - `peek 806A27D8 16`: so many bytes of the console's memory, in hexadecimal; `poke 806A27D8 00FF`: writes those. An
 //!   address may be `*810056C0+24`: 24 bytes into what the pointer at 810056C0 points to.
@@ -110,9 +111,8 @@ impl Game {
 
 /// An order that takes some fields.
 enum Doing {
-    /// The fields it goes on for, and those after it.
-    Play(Step, u32, u32),
-    Second(u32, u32),
+    /// Whether the second player does it, the fields it goes on for, and those after it.
+    Play(Step, bool, u32, u32),
     Run(u32),
     Until(String, bool, u32),
     When(Number, u32),
@@ -170,21 +170,13 @@ impl Doing {
             *left == u32::MAX
         }
         Ok(match self {
-            Doing::Play(step, held, after) => {
+            Doing::Play(step, second, held, after) => {
                 if *held > 0 {
                     *held -= 1;
-                    step.play();
+                    step.play(*second);
                     return Ok(false);
                 }
-                step.end();
-                over(after)
-            }
-            Doing::Second(held, after) => {
-                if *held > 0 {
-                    *held -= 1;
-                    return Ok(false);
-                }
-                wii_input::hold_second(0);
+                step.end(*second);
                 over(after)
             }
             Doing::Run(left) => over(left),
@@ -198,17 +190,17 @@ impl Doing {
             }
             Doing::Own(own, held, after, left) => {
                 if over(left) {
-                    wii_input::hold(0);
+                    step::press(false, 0);
                     return Err(format!("there is still something to press after {MOST_OWN} fields"));
                 }
                 if *held > 0 {
                     *held -= 1;
                 } else if *after > 0 {
                     *after -= 1;
-                    wii_input::hold(0);
+                    step::press(false, 0);
                 } else {
                     let press = own(mem);
-                    wii_input::hold(press.map_or(0, |press| press.buttons));
+                    step::press(false, press.map_or(0, |press| press.buttons));
                     let Some(press) = press else { return Ok(true) };
                     // (This field is one of them.)
                     (*held, *after) = (press.held.saturating_sub(1), press.after);
@@ -274,21 +266,20 @@ impl Orders {
                 if self.free.take().is_some() {
                     draw(false);
                 }
-                step.play();
+                step.play(false);
                 let held = if step.lasts() { held } else { 0 };
-                return Ok(Some(Doing::Play(step, held, MOMENT)));
+                return Ok(Some(Doing::Play(step, false, held, MOMENT)));
             }
-            Order::Second(Step::Press(buttons), held) => {
-                wii_input::hold_second(buttons);
-                return Ok(Some(Doing::Second(held, MOMENT)));
+            Order::Second(step, held) => {
+                step.play(true);
+                let held = if step.lasts() { held } else { 0 };
+                return Ok(Some(Doing::Play(step, true, held, MOMENT)));
             }
-            Order::Second(step, _) => {
-                if let Step::Point(place) = step {
-                    wii_input::point_second(Some(place));
-                }
-                return Ok(Some(Doing::Run(MOMENT)));
+            Order::Hold(second, buttons) => step::hold_on(second, buttons),
+            Order::SecondGone => {
+                step::hold_on(true, 0);
+                wii_input::leave_second();
             }
-            Order::SecondGone => wii_input::leave_second(),
             Order::Shaking(on) => self.shaking = on,
             Order::Drawing(on) => {
                 ALL_DRAWN.store(on, Ordering::Relaxed);
@@ -359,6 +350,7 @@ impl Orders {
 
     /// The player's own controls play from now on.
     fn let_play(&mut self) {
+        step::hold_on(false, 0);
         wii_input::free();
         self.real = true;
     }
@@ -491,7 +483,7 @@ mod tests {
     #[test]
     fn a_button_is_held_for_its_fields_and_let_go_before_the_next_order() {
         let mem = Mem::new();
-        let mut doing = Doing::Play(Step::Press(button::A), 3, 2);
+        let mut doing = Doing::Play(Step::Press(button::A), false, 3, 2);
         let fields = std::iter::from_fn(|| (!doing.field(mem, &GAME).unwrap()).then_some(())).count();
         assert_eq!(fields, 5);
     }

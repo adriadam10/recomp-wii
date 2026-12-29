@@ -5,6 +5,7 @@
 
 use wii_input::{button, typing};
 use wii_settings::Key;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// From now on the game is played by steps alone, with the remote at the middle of the picture to begin with.
 pub fn take_over() {
@@ -22,23 +23,46 @@ pub enum Step {
     Shake,
 }
 
+/// The buttons each player holds all along (`hold`), whatever else is pressed.
+static HELD: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// From now on the player, the first or the `second`, holds `buttons` all along.
+pub fn hold_on(second: bool, buttons: u32) {
+    HELD[usize::from(second)].store(buttons, Ordering::Relaxed);
+    press(second, 0);
+}
+
+/// The player holds `buttons`, and what they hold all along.
+pub fn press(second: bool, buttons: u32) {
+    let buttons = buttons | HELD[usize::from(second)].load(Ordering::Relaxed);
+    if second { wii_input::hold_second(buttons) } else { wii_input::hold(buttons) }
+}
+
 impl Step {
-    /// Does it, or goes on doing it: called at each field it lasts.
-    pub fn play(&self) {
-        match self {
-            Step::Press(buttons) => wii_input::hold(*buttons),
-            Step::Point(place) => wii_input::point(Some(*place)),
-            Step::Lean(stick) => wii_input::stick(*stick),
-            Step::Text(text) => typing::text(text),
-            Step::Key(key) => _ = typing::key(*key, true, false),
-            Step::Shake => wii_input::tap_shake(),
+    /// Does it, or goes on doing it, with the first player's remote or the `second`'s: called at each field it lasts.
+    pub fn play(&self, second: bool) {
+        match (self, second) {
+            (Step::Press(buttons), _) => press(second, *buttons),
+            (Step::Point(place), false) => wii_input::point(Some(*place)),
+            (Step::Point(place), true) => wii_input::point_second(Some(*place)),
+            (Step::Lean(stick), false) => wii_input::stick(*stick),
+            (Step::Lean(stick), true) => wii_input::stick_second(*stick),
+            (Step::Shake, false) => wii_input::tap_shake(),
+            (Step::Shake, true) => wii_input::tap_shake_second(),
+            (Step::Text(text), _) => typing::text(text),
+            (Step::Key(key), _) => _ = typing::key(*key, true, false),
         }
     }
 
+    /// Whether it is done with a remote, and not typed.
+    pub fn has_player(&self) -> bool {
+        !matches!(self, Step::Text(_) | Step::Key(_))
+    }
+
     /// Lets go of what is held.
-    pub fn end(&self) {
+    pub fn end(&self, second: bool) {
         if let Step::Press(_) = self {
-            wii_input::hold(0);
+            press(second, 0);
         }
     }
 
@@ -61,7 +85,7 @@ impl Step {
                 (Some(text), _) => Step::Text(text.into()),
                 // (The input's places go from -1 to 1.)
                 (None, Some((x, y))) => Step::Point([x.parse::<f32>().ok()? * 2.0 - 1.0, y.parse::<f32>().ok()? * 2.0 - 1.0]),
-                (None, None) => Step::Press(what.chars().map(named).try_fold(0, |all, one| Some(all | one?))?),
+                (None, None) => Step::Press(all_named(what)?),
             },
         })
     }
@@ -82,6 +106,10 @@ const NAMES: [(char, u32); 10] = [
 
 fn named(name: char) -> Option<u32> {
     NAMES.iter().find(|(one, _)| *one == name).map(|(_, button)| *button)
+}
+
+pub fn all_named(names: &str) -> Option<u32> {
+    names.chars().map(named).try_fold(0, |all, one| Some(all | one?))
 }
 
 /// What `buttons` are called in an order, in the order of `NAMES`; `none` if there is none.

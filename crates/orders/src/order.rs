@@ -1,7 +1,7 @@
 //! The orders of lib.rs as they are written, a line each: what they are is told there.
 
 use crate::MOMENT;
-use crate::step::Step;
+use crate::step::{self, Step};
 use std::path::PathBuf;
 use wii_runtime::Mem;
 
@@ -9,6 +9,8 @@ use wii_runtime::Mem;
 pub enum Order {
     Play(Step, u32),
     Second(Step, u32),
+    /// Whether the second player, and the buttons held all along.
+    Hold(bool, u32),
     SecondGone,
     Shaking(bool),
     Drawing(bool),
@@ -114,9 +116,12 @@ pub fn parse(line: &str, own: &[&str]) -> Option<Order> {
         ("", _) => return None,
         ("second", "gone") => Order::SecondGone,
         ("second", what) => match parse(what, own)? {
-            Order::Play(step @ (Step::Press(_) | Step::Point(_)), held) => Order::Second(step, held),
+            Order::Play(step, held) if step.has_player() => Order::Second(step, held),
+            Order::Hold(false, buttons) => Order::Hold(true, buttons),
             _ => return None,
         },
+        ("hold", "off") => Order::Hold(false, 0),
+        ("hold", names) if !names.is_empty() => Order::Hold(false, step::all_named(names)?),
         ("shaking", "on") => Order::Shaking(true),
         ("shaking", "off") => Order::Shaking(false),
         ("drawing", "on") => Order::Drawing(true),
@@ -182,6 +187,9 @@ mod tests {
         assert_eq!(parse("AB 60"), Some(Order::Play(Step::Press(button::A | button::B), 60)));
         assert_eq!(parse("=Ann Lee"), Some(Order::Play(Step::Text("Ann Lee".into()), MOMENT)));
         assert_eq!(parse("second A 60"), Some(Order::Second(Step::Press(button::A), 60)));
+        assert_eq!((parse("second shake 30"), parse("second lean1/0")), (Some(Order::Second(Step::Shake, 30)), Some(Order::Second(Step::Lean([1.0, 0.0]), MOMENT))));
+        assert_eq!((parse("hold AB"), parse("hold off"), parse("hold")), (Some(Order::Hold(false, button::A | button::B)), Some(Order::Hold(false, 0)), None));
+        assert_eq!((parse("second hold B"), parse("second second hold B")), (Some(Order::Hold(true, button::B)), None));
         assert_eq!((parse("second gone"), parse("second =Ann"), parse("second")), (Some(Order::SecondGone), None, None));
         assert_eq!((parse("until Title"), parse("while Title")), (Some(Order::Until("Title".into(), true)), Some(Order::Until("Title".into(), false))));
         let ball = Number { pointer: 0x8100_442C, offset: 172, under: true, limit: 4.5 };

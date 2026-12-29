@@ -632,6 +632,8 @@ struct Second {
     /// setting says.
     scripted: bool,
     scripted_pointer: Option<[f32; 2]>,
+    scripted_stick: [f32; 2],
+    tapped_shake: bool,
     held: u32,
     /// The gamepad that is the second player's, as last read, and the name it was taken by
     /// (with whether another gamepad had the same name then): that gamepad stays the second
@@ -1310,7 +1312,13 @@ impl Host {
         self.second.last_sample = Some(now);
         self.second.read = true;
         if self.second.scripted {
-            return Some(Remote { buttons: self.second.held, pointer: self.second.scripted_pointer, ..Remote::default() });
+            return Some(Remote {
+                buttons: self.second.held,
+                pointer: self.second.scripted_pointer,
+                stick: self.second.scripted_stick,
+                shake: std::mem::take(&mut self.second.tapped_shake),
+                ..Remote::default()
+            });
         }
         if self.scripted_only {
             return None;
@@ -2176,6 +2184,22 @@ pub fn point_second(position: Option<[f32; 2]>) {
     with_host(|h| {
         h.second.scripted = true;
         h.second.scripted_pointer = position;
+    });
+}
+
+/// In a scripted run, a second player holding the stick at `position` (as for [`stick`]) from now on.
+pub fn stick_second(position: [f32; 2]) {
+    with_host(|h| {
+        h.second.scripted = true;
+        h.second.scripted_stick = clamp_unit(position);
+    });
+}
+
+/// In a scripted run, a second player who shakes the remote once at the next sample.
+pub fn tap_shake_second() {
+    with_host(|h| {
+        h.second.scripted = true;
+        h.second.tapped_shake = true;
     });
 }
 
@@ -3219,6 +3243,10 @@ mod tests {
         assert_eq!((second.buttons, second.shake), (button::A | button::Z, false));
         h.held = 0;
         assert_eq!(h.sample().buttons, 0);
+        // The second player's too, leant as told.
+        (h.second.scripted, h.second.tapped_shake, h.second.scripted_stick) = (true, true, [0.0, 1.0]);
+        let second = [(); 2].map(|()| h.sample_second().map(|remote| (remote.shake, remote.stick)));
+        assert_eq!(second, [Some((true, [0.0, 1.0])), Some((false, [0.0, 1.0]))]);
     }
 
     #[test]
