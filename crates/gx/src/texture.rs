@@ -562,7 +562,8 @@ fn decode_upload(
 fn repaint_levels(replacements: &dyn Replacements, by: u64, key: &TextureKey, hd: Option<HdCopy>, rgba: &mut Vec<u8>) -> (u32, u32) {
     let scale = if key.levels <= 1 && hd.is_none() { replacements.scale(by).max(1) } else { 1 };
     if scale > 1 {
-        *rgba = enlarged(rgba, key.width, key.height, scale);
+        // (In the formats of only brightness that is how solid a texel is too: weighed by it, every edge would be as bright as can be.)
+        *rgba = enlarged(rgba, key.width, key.height, scale, !matches!(key.format, format::I4 | format::I8));
     }
     let (width, height) = (key.width * scale, key.height * scale);
     replacements.repaint(by, width, height, key.levels, rgba);
@@ -570,8 +571,8 @@ fn repaint_levels(replacements: &dyn Replacements, by: u64, key: &TextureKey, hd
 }
 
 /// A picture `scale` times larger, each point between the four nearest, as the graphics card shows the small one; but what is
-/// see-through gives no colour to what is beside it.
-fn enlarged(rgba: &[u8], width: u32, height: u32, scale: u32) -> Vec<u8> {
+/// see-through gives no colour to what is beside it, if its colours are `weighed`.
+fn enlarged(rgba: &[u8], width: u32, height: u32, scale: u32, weighed: bool) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let along = |at: u32, len: usize| {
         let from = ((at as f32 + 0.5) / scale as f32 - 0.5).clamp(0.0, (len - 1) as f32);
@@ -586,7 +587,7 @@ fn enlarged(rgba: &[u8], width: u32, height: u32, scale: u32) -> Vec<u8> {
                 .map(|(x, y, share)| (&rgba[(y * w + x) * 4..][..4], share));
             let solid: f32 = near.iter().map(|(texel, share)| f32::from(texel[3]) * share).sum();
             for c in 0..3 {
-                let colour = |(texel, share): &(&[u8], f32)| f32::from(texel[c]) * if solid > 0.0 { f32::from(texel[3]) * share / solid } else { *share };
+                let colour = |(texel, share): &(&[u8], f32)| f32::from(texel[c]) * if weighed && solid > 0.0 { f32::from(texel[3]) * share / solid } else { *share };
                 out.push(near.iter().map(colour).sum::<f32>().round() as u8);
             }
             out.push(solid.round() as u8);
@@ -1219,11 +1220,15 @@ mod tests {
 
     #[test]
     fn a_larger_picture_goes_from_one_texel_to_the_next() {
-        let out = enlarged(&[0, 0, 0, 255, 100, 100, 100, 255], 2, 1, 2);
+        let out = enlarged(&[0, 0, 0, 255, 100, 100, 100, 255], 2, 1, 2, true);
         assert_eq!(out.chunks_exact(4).map(|p| (p[0], p[3])).collect::<Vec<_>>(), [(0, 255), (25, 255), (75, 255), (100, 255)].repeat(2));
         // Black beside white that cannot be seen stays black.
-        let out = enlarged(&[0, 0, 0, 200, 255, 255, 255, 0], 2, 1, 2);
+        let out = enlarged(&[0, 0, 0, 200, 255, 255, 255, 0], 2, 1, 2, true);
         assert_eq!(out.chunks_exact(4).map(|p| (p[0], p[3])).collect::<Vec<_>>(), [(0, 200), (0, 150), (0, 50), (255, 0)].repeat(2));
+        // Of only brightness, a texel of 0 and one of 200 by turns: up and down again by what is between.
+        let key = TextureKey { address: 0, width: 8, height: 4, format: format::I8, levels: 1, mipmapped: false, tlut: 0 };
+        let up = decode_upload(1, &key, &[0, 200].repeat(16), &[], None, None, Some((&Larger, 0)));
+        assert_eq!(up.rgba.chunks_exact(4).take(4).map(|p| (p[0], p[3])).collect::<Vec<_>>(), [(0, 0), (50, 50), (150, 150), (150, 150)]);
     }
 
     #[test]
