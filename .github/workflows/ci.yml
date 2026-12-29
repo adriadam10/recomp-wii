@@ -35,6 +35,8 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: recursive
       - uses: ./.github/actions/sdl3
       - uses: mozilla-actions/sccache-action@v0.0.11
       - name: As a recomp of another game has it
@@ -48,12 +50,16 @@ jobs:
     defaults:
       run:
         shell: msys2 {0}
+    env:
+      CMAKE_GENERATOR: Ninja
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: recursive
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-rust
+          install: mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-sdl3
       - run: cargo check --workspace --locked
       - name: A game's code, with the compiler the player downloads
         run: WII_FETCH=1 cargo test --locked -p wii-library

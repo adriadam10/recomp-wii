@@ -2,7 +2,7 @@
 
 What the native ports of Wii games (static recompilations) have in common, in Rust: the recompiler, which translates a game's PowerPC
 code to Rust ahead of time, and what replaces the console around it. A port adds what belongs to its game: the addresses of its
-functions, what it does in place of some of them, and its menu.
+functions, what it does in place of some of them, and the looks and words of its menu.
 
 It comes from [FaceShip](https://github.com/tangerineturtle1/Faceship), tangerineturtle1's recompilation of *Super Mario Galaxy 2*, with
 what [lo12-recomp](https://github.com/adriadam10/lo12-recomp) added to play a game built on other libraries. What is taken from where:
@@ -24,6 +24,7 @@ There is no processor emulation, neither an interpreter nor a JIT, and nothing o
 | `input`, `settings`, `xr`, `sdl` | Keyboard, mouse, gamepads and real Wii Remotes; the player's settings; VR; SDL 3 |
 | `look`, `formats`, `assets`, `j3d` | FaceShip's menu, and readers for the files it is drawn with |
 | `game` | What the port says of its game: title, versions, window class |
+| `menu` | The launcher and the menu while playing, with [recomp-menu](https://github.com/adriadam10/recomp-menu)'s screens; the settings file, the list of mods and the program's own update |
 | `orders` | Test runs: the game goes by its own fields and takes orders from a file or a pipe, with the same result each time. `tools/real.py` plays the same files with a real keyboard or gamepad |
 | `perf`, `presence` | Measurements for the overlay; Discord |
 
@@ -46,7 +47,13 @@ wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.2.0" }
 5. If the port wants its game faster, a profile: which functions run, from a few games played with a library made with `Profile::Count`
    and put together by `llvm-profdata merge --sparse`. In the program as an `.xz`, given to the compiler by `Profile::unpack` and to the
    stamp by `Stamp::with`. In lo12-recomp the game's code takes from 4 to 18 % fewer cycles with it, by event; its `tools/train.sh` is the example.
-6. The menu while playing is the port's own, by `wii_render::pause::set_pause_menu`; without one, it is FaceShip's.
+6. The player's first set-up is `wii_library::prepare::run`: the files out of their disc image, and steps 2 and 3, with its progress as
+   [RecompLauncher](https://recomplauncher.com) and recomp-menu read it.
+7. The launcher and the menu while playing: after `wii_game::set`, `wii_menu::set(Menu { … })` with the port's icon, colours, languages,
+   settings of its own and words; then `wii_menu::Launcher` and `wii_menu::pause::install`. Their settings are those of the port's
+   `recomplauncher.json`: a test with `wii_menu::unread_options` says whether one is not read. A package of the port carries the notices of
+   recomp-menu, Dear ImGui and Nunito, all in `third_party/recomp-menu`. Another menu is given by `wii_render::pause::set_pause_menu`;
+   without either, it is FaceShip's.
 
 lo12-recomp is a whole example. What only *Super Mario Galaxy 2* has is behind the feature `galaxy2` of `input`, `look`, `presence` and
 `render`, which is off.
@@ -56,7 +63,8 @@ ten minutes: the port's changelog should say so.
 
 ## Building
 
-`cargo test --workspace`, with SDL 3 installed on Linux.
+`git submodule update --init` after cloning, and `cargo test --workspace`, with SDL 3, CMake and a C++20 compiler installed. (Cargo brings the
+submodule by itself to a port that takes the crates by tag.)
 
 ## Licence
 

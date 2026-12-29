@@ -1,0 +1,15 @@
+[package]
+name = "wii-menu"
+description = "The launcher and the pause menu of a port: recomp-menu's screens, with the settings, the mods and the updates every port has"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+wii-game = { path = "../game" }
+wii-render = { path = "../render" }
+wii-settings = { path = "../settings" }
+recomp-update = { git = "https://github.com/adriadam10/recomp-update", tag = "v0.1.0" }
+
+[build-dependencies]
+cmake = "0.1"

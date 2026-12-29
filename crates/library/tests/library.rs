@@ -2,6 +2,7 @@
 //! With the compiler installed, or, with `WII_FETCH=1`, with the one the program downloads.
 
 use wii_library::compile::{Profile, Toolchain, compile};
+use wii_library::prepare::{Port, run};
 use wii_library::{Code, Stamp, open, toolchain};
 use wii_recomp::{Analysis, Config, Options, RegionMap, generate};
 use wii_runtime::{Cpu, Entry, GuestFn, Mem, install_functions, lookup_function};
@@ -43,12 +44,16 @@ fn executable() -> Vec<u8> {
 fn translated(name: &str) -> (PathBuf, PathBuf) {
     let folder = std::env::temp_dir().join(format!("wii-{name}-{}", std::process::id()));
     let source = folder.join("source");
-    std::fs::create_dir_all(&source).unwrap();
+    translate(&source);
+    (folder, source)
+}
+
+fn translate(source: &Path) {
+    std::fs::create_dir_all(source).unwrap();
     let analysis = Analysis::run_with(&wii_dol::Dol::parse(executable()).unwrap(), &[HOOKED]);
     let config = Config::parse(&format!("hook {HOOKED:08x} test")).unwrap();
     let region = RegionMap::parse("game TEST01\nrange 80000000 81800000 0").unwrap();
-    generate(&analysis, &source, &Options { parts: 2, config, region, modules: Vec::new() }).unwrap();
-    (folder, source)
+    generate(&analysis, source, &Options { parts: 2, config, region, modules: Vec::new() }).unwrap();
 }
 
 fn compiler(folder: &Path) -> Toolchain {
@@ -78,6 +83,34 @@ fn the_library_runs_and_calls_the_program_back() {
     lookup_function(BASE).unwrap()(&mut cpu);
     assert_eq!(cpu.r[3], (4 + 1) * 2 * 10);
     let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn the_set_up_makes_the_library_once_and_takes_nothing_from_what_is_no_copy() {
+    let data = std::env::temp_dir().join(format!("wii-set-up-{}", std::process::id()));
+    let (code, game, stamp) = (data.join("code"), data.join("game"), Stamp::of(&["set-up"]));
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::write(code.join("before.code"), "of another version").unwrap();
+    let done = std::cell::Cell::new(0);
+    let port = Port {
+        accepts: &|_| panic!("there is no disc"),
+        translate: &|_, source| {
+            done.set(done.get() + 1);
+            translate(source);
+            Ok(())
+        },
+        profile: None,
+        stamp,
+    };
+    let left = || std::fs::read_dir(&code).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    for (again, times) in [(false, 1), (false, 1), (true, 2)] {
+        run(&port, Path::new(""), &game, &data, again).unwrap();
+        assert_eq!((done.get(), left()), (times, vec![stamp.library(&code)]));
+    }
+    let no_copy = data.join("notes.iso");
+    std::fs::write(&no_copy, "no disc").unwrap();
+    assert!(run(&port, &no_copy, &game, &data, false).is_err() && !game.exists());
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 /// What the test below runs in a program of its own, as the counts are written while one runs. Does nothing by itself.

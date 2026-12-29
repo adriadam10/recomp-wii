@@ -6,6 +6,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+wii-disc = { path = "../disc" }
 wii-recomp = { path = "../recomp" }
 wii-runtime = { path = "../runtime" }
 recomp-update = { git = "https://github.com/adriadam10/recomp-update", tag = "v0.1.0" }

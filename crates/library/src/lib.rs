@@ -5,6 +5,7 @@
 //! file's name, so a library made from anything else is not taken for it.
 
 pub mod compile;
+pub mod prepare;
 pub mod toolchain;
 
 use std::path::{Path, PathBuf};
