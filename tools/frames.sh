@@ -80,9 +80,13 @@ one)  # (compare's own)
     montage -label "$n ours" "$a" -label Dolphin "$b" -label "differs $diff, most $peak" "$frames/$n-d.png" -resize '640x380!' -tile 3x -geometry +2+2 "$frames/$n.jpg"
     rm "$frames/$n-d.png"; echo "${peak% *} $diff $n ${peak#* }" ;;
 compare)
-    shift; program; new=$(mktemp "$frames/result.XXXX"); trap 'rm -f "$new"' EXIT
-    for name in "${@:-}"; do find "$frames" -maxdepth 1 -name "$name*.dff" -printf '%f\n'; done | sed 's/\.dff$//' | sort -u | xargs -r -P 4 -I{} "$me" one {} > "$new"
-    [ -s "$new" ] || { echo "no frame of those in $frames" >&2; exit 1; }
+    shift; program
+    mapfile -t names < <(for name in "${@:-}"; do find "$frames" -maxdepth 1 -name "$name*.dff" -printf '%f\n'; done | sed 's/\.dff$//' | sort -u)
+    [ ${#names[@]} != 0 ] || { echo "no frame of those in $frames" >&2; exit 1; }
+    # (Fetched here if any wants it: what goes wrong is said, and once.)
+    for name in "${names[@]}"; do [ "$frames/$name-dolphin.png" -nt "$frames/$name.dff" ] || { fetch_dolphin; break; }; done
+    new=$(mktemp "$frames/result.XXXX"); trap 'rm -f "$new"' EXIT
+    printf '%s\n' "${names[@]}" | xargs -P 4 -I{} "$me" one {} > "$new"
     sort -rg "$new" > "$frames/result.txt"; head -n 40 "$frames/result.txt" ;;
 zoom)
     [ $# -ge 3 ] || usage

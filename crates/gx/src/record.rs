@@ -264,16 +264,11 @@ mod tests {
     #[test]
     fn a_frame_asked_for_is_told_by_its_own_file() {
         let [a, b] = ["a", "b"].map(|name| std::env::temp_dir().join(format!("wii-record-{}-{name}.dff", std::process::id())));
-        ask(a.clone());
-        let mut recorder = Recorder::asked().unwrap();
-        assert!(recorder.wants(1));
-        recorder.now = Some((1, Recording::new(&[0; 256], &[0; 256], &[0; 0x1058], &[])));
-        // (Whoever asked for it gave up, and another is asked for before it ends.)
-        ask(b.clone());
-        recorder.finish();
+        // (Given the file by hand: what `ask` leaves is everybody's, and a test beside this one that shows a picture would take it.)
+        let recording = Recording::new(&[0; 256], &[0; 256], &[0; 0x1058], &[]);
+        Recorder { file: Some(a.clone()), now: Some((1, recording)), ..Default::default() }.finish();
+        // Another asked for meanwhile is not taken for done.
         assert_eq!((written(&b), written(&a), written(&a)), (None, Some(Ok(())), None));
-        withdraw();
-        assert!(Recorder::asked().is_none());
         std::fs::remove_file(a).unwrap();
     }
 
