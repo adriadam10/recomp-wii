@@ -148,8 +148,8 @@ struct CopiedTexture {
     /// Bytes of RAM it takes.
     size: u32,
     /// Hash of the RAM the copy went to, as it was left at the copy. The copy itself is not written
-    /// there (but see `in_ram`), only marks (see [`mark_copied`]), so while RAM still holds these
-    /// bytes, nothing else has been put there.
+    /// there (but see `in_ram`): that RAM is cleared (see [`clear_copied`]), and while it still
+    /// holds these bytes, nothing else has been put there.
     hash: u64,
     /// The copy has been written to RAM as well (see [`CopiesToRam`]): `hash` is of its bytes.
     in_ram: bool,
@@ -159,20 +159,25 @@ struct CopiedTexture {
     checked: (u64, bool),
 }
 
-/// Marks the `size` bytes of RAM at `address` that copy `id` lands on: a word in each line of 32 bytes. `row` is how many lines
-/// a row of its blocks takes, and `stride` how many there are from one row to the next (0: the rows are together); what is
-/// between them is not the copy's.
+/// What the RAM a copy lands on is cleared to: next to black, or to nothing, in every format, should it be drawn; and not
+/// zero, which a game may clear it to itself.
+const CLEARED: [u8; 4096] = [1; 4096];
+
+/// Clears the `size` bytes of RAM at `address` that a copy lands on. `row` is how many lines of 32 bytes a row of its blocks
+/// takes, and `stride` how many there are from one row to the next (0: the rows are together); what is between them is not
+/// the copy's.
 ///
 /// On the console the copy overwrites what was there. Left as it was, RAM did not tell when a game frees the copy and loads
 /// there the very bytes it had before: a scene that is faded out and comes back to its place. The copy was taken to be there
 /// still, and written over the scene when a texture of it was read. (Dolphin clears that memory for the same reason.)
-fn mark_copied(mem: Mem, address: u32, size: u32, row: u32, stride: u32, id: u64) {
-    let mark = (id as u32).wrapping_mul(0x9E37_79B1) | 1;
+fn clear_copied(mem: Mem, address: u32, size: u32, row: u32, stride: u32) {
     let lines = size / 32;
     let (row, stride) = if stride > row { (row, stride) } else { (lines, lines.max(1)) };
     for start in (0..lines).step_by(stride as usize) {
-        for line in start..(start + row).min(lines) {
-            mem.w32(address + line * 32, mark);
+        let bytes = start * 32..(start + row).min(lines) * 32;
+        for at in bytes.clone().step_by(CLEARED.len()) {
+            let len = CLEARED.len().min((bytes.end - at) as usize);
+            mem.write_bytes(address + at, &CLEARED[..len]);
         }
     }
 }
@@ -1732,7 +1737,7 @@ impl CommandStream {
     }
 
     /// A copy to a texture. The texture the game will read back is made on the GPU, at the
-    /// address the copy goes to; RAM is only marked (see [`mark_copied`]).
+    /// address the copy goes to; RAM is only cleared (see [`clear_copied`]).
     fn copy_to_texture(&mut self, source: Rect, execute: u32, filter: CopyFilter, mem: Mem) {
         let format = (execute >> 4 & 7) | (execute >> 3 & 1) << 3;
         let half = execute >> 9 & 1 != 0;
@@ -1778,10 +1783,9 @@ impl CommandStream {
             self.next_copy += 1;
             COPY_ID | self.next_copy
         });
-        // (With the renderer given up, nothing would ever take the marks' place for a texture that reads them.)
-        if self.copies_to_ram != CopiesToRam::Never && self.readback_failures < READBACK_TRIES {
+        if self.copies_to_ram != CopiesToRam::Never {
             let row = texture::level_size(texture_format, width, 1) / 32;
-            mark_copied(mem, address, size, row, self.bp[bp::COPY_STRIDE] & 0x3FF, id);
+            clear_copied(mem, address, size, row, self.bp[bp::COPY_STRIDE] & 0x3FF);
         }
         let hash = texture::hash_bytes(mem.bytes(address, size).unwrap_or_default(), 0);
         self.copies.insert(
@@ -2077,9 +2081,9 @@ mod tests {
         copy(0x0020_0000, 640, 480, 1 << 14)
     }
 
-    /// Whether a copy has left no more than its marks in memory that was all zeros.
-    fn only_marked(mem: Mem, address: u32, size: u32) -> bool {
-        mem.bytes(address, size).unwrap().chunks(32).all(|line| line[..4] != [0; 4] && line[4..] == [0; 28])
+    /// Whether a copy went to this memory, and was not written there.
+    fn only_cleared(mem: Mem, address: u32, size: u32) -> bool {
+        mem.bytes(address, size).unwrap().iter().all(|&b| b == CLEARED[0])
     }
 
     fn collect(gx: &mut CommandStream) -> Arc<Mutex<Vec<Frame>>> {
@@ -2129,7 +2133,7 @@ mod tests {
         // Frame 2: the same copy and read; the texture stays the same one.
         gx.write(&s, mem, &mut markers);
         // Frame 3: the CPU has put something else there.
-        mem.write_bytes(address, &[1u8; 32]);
+        mem.write_bytes(address, &[2u8; 32]);
         let mut s = textured_triangle(address, texture::format::I8, 64, 32);
         s.extend(show());
         gx.write(&s, mem, &mut markers);
@@ -2186,12 +2190,12 @@ mod tests {
         const A8: u32 = 7 << 4;
         const HALF: u32 = 1 << 9;
 
-        // An A8 copy at half size (stored as I8, 64×32), read as I8: nothing but its marks goes to memory.
+        // An A8 copy at half size (stored as I8, 64×32), read as I8: its memory is cleared, and no more.
         let mut s = copy(address, 128, 64, A8 | HALF);
         s.extend(textured_triangle(address, texture::format::I8, 64, 32));
         s.extend(show());
         gx.write(&s, mem, &mut markers);
-        assert!(only_marked(mem, address, 2048));
+        assert!(only_cleared(mem, address, 2048));
         // Read as IA4, which takes each of its bytes for four bits of alpha and four of
         // intensity: the copy is asked back and written where the console has it, the frame
         // ending for that before anything of the draw is in it.
@@ -2249,7 +2253,7 @@ mod tests {
         let Command::CopyToTexture(c) = frames[0].commands[0] else { panic!("no copy: {:?}", frames[0].commands) };
         assert!(frames.iter().all(|f| f.commands.iter().all(|c| !matches!(c, Command::ReadCopy(_)))));
         assert_eq!(frames[1].uploads[0].rgba[..4], [0x33; 4]);
-        assert!(only_marked(mem, address, 64));
+        assert!(only_cleared(mem, address, 64));
         assert_eq!(gx.frame.evictions, vec![c.id]);
     }
 
@@ -2290,7 +2294,8 @@ mod tests {
         let mut s = load_bp(0x4D, 16);
         s.extend(copy(address, 64, 32, A8));
         gx.write(&s, mem, &mut Vec::new());
-        assert!((0..64).all(|line| (mem.r32(address + 32 * line) != 0) == (line % 16 < 8)));
+        let written = |line: u32| mem.bytes(address + 32 * line, 32).unwrap();
+        assert!((0..64).all(|line| *written(line) == [if line % 16 < 8 { CLEARED[0] } else { 0 }; 32]));
     }
 
     #[test]
@@ -2310,7 +2315,7 @@ mod tests {
         gx.write(&s, mem, &mut markers);
         assert!(started.elapsed() < READBACK_WAIT);
         assert_eq!(gx.readback_failures, 2);
-        assert!(only_marked(mem, address, 2048));
+        assert!(only_cleared(mem, address, 2048));
         // The frame was ended for each of the two.
         assert_eq!(gx.frame_number, 3);
         // A third failure is the last: after it nothing is asked, and no frame ended for it.
@@ -2318,10 +2323,6 @@ mod tests {
         s.extend(textured_triangle(address, texture::format::I4, 64, 32));
         gx.write(&s, mem, &mut markers);
         assert_eq!((gx.readback_failures, gx.frame_number), (READBACK_TRIES, 4));
-        // Nor is a copy marked any more: the marks would be drawn.
-        mem.write_bytes(address, &[0; 2048]);
-        gx.write(&copy(address, 64, 32, A8), mem, &mut markers);
-        assert!(mem.bytes(address, 2048).unwrap().iter().all(|&b| b == 0));
     }
 
     #[test]
