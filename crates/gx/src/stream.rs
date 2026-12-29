@@ -83,6 +83,7 @@ pub mod bp {
 
 /// Transform-memory ranges sent to the renderer as blocks, in [`Blocks`] order.
 const XF_BLOCKS: [(usize, usize); 5] = [(0x000, 0x100), (0x400, 0x460), (0x500, 0x600), (0x600, 0x680), (0x1000, 0x1058)];
+const BLOCK_XF_REGS: usize = 4;
 const BLOCK_BP: usize = 5;
 const BLOCK_EXTRA: usize = 6;
 const ALL_BLOCKS: u8 = 0x7F;
@@ -473,6 +474,10 @@ impl CommandStream {
 
     /// Plays a recorded frame, as if the game had just sent it.
     pub fn play(&mut self, recording: &Recording, mem: Mem) {
+        // (The game's own state is put back after it: a game tells what changes and no more, and would go on with the recording's.)
+        let registers = (self.cp, self.bp, self.xf.clone(), self.tev_colors, self.tev_konst);
+        let (tmem, bp_mask) = (self.tmem.clone(), self.bp_mask);
+        let half_told = (std::mem::take(&mut self.pending), std::mem::take(&mut self.need));
         (self.cp, self.bp) = (std::array::from_fn(|i| recording.cp[i]), std::array::from_fn(|i| recording.bp[i]));
         self.xf[..0x1058].copy_from_slice(&recording.xf);
         self.tmem.copy_from_slice(&recording.tmem);
@@ -487,6 +492,10 @@ impl CommandStream {
             }
         }
         self.write(&recording.commands[done..], mem, &mut markers);
+        (self.cp, self.bp, self.xf, self.tev_colors, self.tev_konst) = registers;
+        (self.tmem, self.bp_mask) = (tmem, bp_mask);
+        (self.pending, self.need) = half_told;
+        (self.dirty, self.loaders, self.bound) = (ALL_BLOCKS, Default::default(), None);
     }
 
     /// Development aid (`WII_GX_CENSUS=1`): prints `what` the first time `key` is seen, so that
@@ -890,6 +899,10 @@ impl CommandStream {
                         crate::vertex::cp::MATRIX_INDEX_A => self.xf[0x1018] = value,
                         crate::vertex::cp::MATRIX_INDEX_B => self.xf[0x1019] = value,
                         _ => {}
+                    }
+                    // (Marked here: the same value told to the transform unit next changes nothing, and the draw would keep the old block.)
+                    if matches!(register, crate::vertex::cp::MATRIX_INDEX_A | crate::vertex::cp::MATRIX_INDEX_B) {
+                        self.dirty |= 1 << BLOCK_XF_REGS;
                     }
                     // The descriptors and formats; array bases and strides are read as they are used.
                     if (crate::vertex::cp::MATRIX_INDEX_A..crate::vertex::cp::ARRAY_BASE).contains(&register) {
@@ -2087,6 +2100,39 @@ mod tests {
         let frame = &frames.lock().unwrap()[0];
         let first_coordinates: Vec<u8> = frame.vertices.chunks(VERTEX_SIZE).step_by(3).map(|v| v[std::mem::offset_of!(crate::vertex::Vertex, matrix) + 1]).collect();
         assert_eq!(first_coordinates, [60, 0, 60]);
+    }
+
+    #[test]
+    fn a_draw_has_the_matrix_told_to_both_units_in_its_registers() {
+        let mem = Mem::new();
+        let mut gx = CommandStream::new();
+        let frames = collect(&mut gx);
+        let mut s = Vec::new();
+        // (As the console's library tells it: first to what loads the vertices, then to the transform unit.)
+        for index in [0x3CF3_CF00_u32, 0x3CF3_C000] {
+            s.extend(load_cp(0x30, index));
+            s.extend([vec![op::LOAD_XF, 0, 0, 0x10, 0x18], index.to_be_bytes().to_vec()].concat());
+            s.extend(triangle());
+        }
+        s.extend(show());
+        gx.write(&s, mem, &mut Vec::new());
+        let frame = &frames.lock().unwrap()[0];
+        let told: Vec<u32> = the_draws(frame).iter().map(|d| frame.consts[d.blocks.xf_regs as usize + 0x18]).collect();
+        assert_eq!(told, [0x3CF3_CF00, 0x3CF3_C000]);
+    }
+
+    #[test]
+    fn the_game_goes_on_with_its_own_registers_after_a_recording() {
+        let mem = Mem::new();
+        let mut gx = CommandStream::new();
+        gx.write(&load_cp(0x50, 0x0000_0200), mem, &mut Vec::new());
+        // (Half a command of the game is waiting for the rest.)
+        gx.write(&load_cp(0x60, 7)[..3], mem, &mut Vec::new());
+        let mut recording = Recording::new(&[0; 256], &[0; 256], &[0; 0x1058], &gx.tmem);
+        recording.command(&load_cp(0x50, 0x0000_2000));
+        gx.play(&recording, mem);
+        gx.write(&load_cp(0x60, 7)[3..], mem, &mut Vec::new());
+        assert_eq!((gx.cp[0x50], gx.cp[0x60], gx.desynced), (0x0000_0200, 7, false));
     }
 
     #[test]

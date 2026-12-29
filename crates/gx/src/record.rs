@@ -190,9 +190,18 @@ impl Recording {
 /// Where the next whole frame is written, for a test run that asks for one ([`ask`]).
 static ASKED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// What became of the frame asked for: `None` until its file is written, or could not be.
+static WRITTEN: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+
 /// The next whole frame is written to `file`.
 pub fn ask(file: PathBuf) {
+    *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+}
+
+/// Whether the frame [asked for](ask) is in its file, told once; `None` while it is not.
+pub fn written() -> Option<Result<(), String>> {
+    WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 #[derive(Default)]
@@ -228,9 +237,14 @@ impl Recorder {
     /// The frame being written is whole.
     pub fn finish(&mut self) {
         if let Some((number, recording)) = self.now.take() {
+            let asked = self.file.is_some();
             let file = self.file.take().unwrap_or_else(|| self.folder.join(format!("{number:06}.dff")));
             let _ = file.parent().map(std::fs::create_dir_all);
-            match std::fs::write(&file, recording.save()) {
+            let done = std::fs::write(&file, recording.save());
+            if asked {
+                *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(done.as_ref().map(|()| ()).map_err(ToString::to_string));
+            }
+            match done {
                 Ok(()) => eprintln!("[gx] frame {number} recorded: {} bytes of commands, {} pieces of memory", recording.commands.len(), recording.updates.len()),
                 Err(e) => eprintln!("[gx] frame {number} could not be recorded: {e}"),
             }

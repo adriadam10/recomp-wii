@@ -6,17 +6,34 @@
 # The code that goes in has been reviewed: the last line of scratchpad/revision/main.estado is the commit reviewed and how many important
 # faults were found, 0. v0.4.1 was reviewed once it had its tag, and v0.4.2 had to follow within the hour. UNREVIEWED=1: without it.
 # TRAILER: a last line for the commit's message.
+# With a version that has its tag, only the ports: for those that did not compile with it at first.
 set -euo pipefail
-cd "$(dirname "$(realpath "$0")")/.."
-version=${1:-} apply="" ports=()
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { sed -n '2,8p' "$0"; exit 2; }
+version=${1:-} apply="" ports=() me=$(realpath "$0")
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { sed -n '2,10p' "$me"; exit 2; }
 shift
+# (The ports' folders are from where it was called.)
 for one in "$@"; do if [ "$one" = --apply ]; then apply=1; else ports+=("$(realpath "$one")"); fi; done
+for port in "${ports[@]}"; do grep -q 'recomp-wii", tag = ' "$port/Cargo.toml" || { echo "$port takes no version of recomp-wii"; exit 1; }; done
+cd "$(dirname "$me")/.."
+move_ports() {
+    local port failed=()
+    for port in "${ports[@]}"; do
+        sed -i "s#\(recomp-wii\", tag = \)\"v[0-9.]*\"#\1\"v$version\"#" "$port/Cargo.toml"
+        (cd "$port" && cargo check -q --workspace && git diff --stat -- Cargo.toml Cargo.lock) || failed+=("$port")
+    done
+    [ ${#failed[@]} = 0 ] || { echo "v$version is out, and these do not compile with it: ${failed[*]}"; exit 1; }
+}
 before=$(grep -oPm1 '^version = "\K[^"]+' Cargo.toml)
 git fetch -q --tags origin
+if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+    [ ${#ports[@]} != 0 ] || { echo "v$version is there already"; exit 1; }
+    echo "v$version is there already: only ${ports[*]}"
+    [ -n "$apply" ] || { echo "nothing done: --apply"; exit 0; }
+    move_ports; exit
+fi
+[ "$(git symbolic-ref -q --short HEAD)" = main ] || { echo "main is not what is checked out"; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "there are changes not committed here:"; git status --short; exit 1; }
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "main and origin/main are not the same"; exit 1; }
-! git rev-parse -q --verify "refs/tags/v$version" > /dev/null || { echo "v$version is there already"; exit 1; }
 [ "$(printf '%s\n' "$before" "$version" | sort -V | tail -1)" = "$version" ] || { echo "v$version is older than v$before"; exit 1; }
 echo "v$before -> v$version, with:"
 git log --oneline "v$before..HEAD"
@@ -42,7 +59,4 @@ git show --stat --oneline HEAD
 git push -q origin main
 git tag "v$version"
 git push -q origin "refs/tags/v$version"
-for port in "${ports[@]}"; do
-    sed -i "s#\(recomp-wii\", tag = \)\"v[0-9.]*\"#\1\"v$version\"#" "$port/Cargo.toml"
-    (cd "$port" && cargo check -q --workspace && git diff --stat -- Cargo.toml Cargo.lock)
-done
+move_ports

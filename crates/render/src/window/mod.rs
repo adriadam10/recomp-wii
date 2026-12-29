@@ -521,6 +521,12 @@ impl wii_look::ui::Sounds for MenuSounds<'_> {
 }
 
 impl Menu {
+    /// A picture with the menu's screen as it is now was drawn. Left out, with the game held still, it is drawn again: no other
+    /// comes after it, and the screen would keep the choice before.
+    fn shown(&mut self, left_out: bool) {
+        self.stale = left_out && (self.menu.is_open() || self.quiet || self.still_since.is_some());
+    }
+
     fn new(options: &Options, in_vr: bool, max_texture_side: usize, refresh_rate: Option<u32>, hdr_active: bool, gpus: Vec<String>) -> Menu {
         let file = options.settings_file.clone();
         let mut settings = file.as_deref().and_then(|f| Settings::load_from(f).ok()).unwrap_or_default();
@@ -1947,7 +1953,7 @@ impl App {
         if let Err(e) = result {
             self.fail(format!("rendering: {e}"));
         }
-        self.menu.stale = false;
+        self.menu.shown(self.renderer.left_out());
         self.count_shown();
         // Development aid: the same frame dumped again at other shares of the way to it.
         if self.pace.fixed.is_some() {
@@ -1984,7 +1990,7 @@ impl App {
             self.fail(format!("rendering: {e}"));
         }
         if show && shows(frame) {
-            self.menu.stale = false;
+            self.menu.shown(self.renderer.left_out());
             self.count_shown();
             self.pace.shown_now();
             self.draw_preview();
@@ -2104,7 +2110,7 @@ impl App {
             self.pace.shown_frame = Some(frame);
         }
         self.shown = shown;
-        self.menu.stale = false;
+        self.menu.shown(self.renderer.left_out());
     }
 
     /// Draws the next frame between game frames if one is due. Returns how long to wait for

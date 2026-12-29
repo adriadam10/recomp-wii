@@ -131,6 +131,8 @@ enum Doing {
     /// The pictures drawn before what is asked of the next ones (what they are made with may be of the ones before), if it
     /// is not asked yet, and since which.
     Look(Option<Ask>, u64, u32),
+    /// The same, for the file a picture's commands are written to: it is over once the file is whole.
+    Frame(Option<PathBuf>, u64, u32),
 }
 
 /// What is asked of a picture.
@@ -251,6 +253,7 @@ impl Doing {
             Doing::Look(ask, since, left) => {
                 let picture = (game.picture)();
                 if over(left) {
+                    draw(false);
                     return Err("the game shows no picture".into());
                 }
                 if ask.is_some() && picture > *since + BEFORE_LOOK {
@@ -264,6 +267,18 @@ impl Doing {
                 let looked = ask.is_none() && picture > *since + 1;
                 draw(!looked);
                 looked
+            }
+            Doing::Frame(path, since, left) => {
+                // (Drawn meanwhile: what a picture nobody sees reads is not gone through, and the file would lack it.)
+                let end = if over(left) { Some(Err("the game shows no picture".into())) } else { wii_hw::gx::record::written() };
+                draw(end.is_none());
+                if let Some(end) = end {
+                    return end.map(|()| true);
+                }
+                if path.is_some() && (game.picture)() > *since + BEFORE_LOOK {
+                    path.take().into_iter().for_each(wii_hw::gx::record::ask);
+                }
+                false
             }
         })
     }
@@ -346,10 +361,7 @@ impl Orders {
             Order::Keep(Some(what)) => self.kept.push(what),
             Order::Keep(None) => self.kept.clear(),
             Order::Shot(path) => return Ok(Some(Doing::Look(Some(Ask::Shot(path)), (self.game.picture)(), MOST_SHOT))),
-            Order::Frame(path) => {
-                wii_hw::gx::record::ask(path);
-                return Ok(Some(Doing::Run(4)));
-            }
+            Order::Frame(path) => return Ok(Some(Doing::Frame(Some(path), (self.game.picture)(), MOST_SHOT))),
             Order::PlayFrame(file, picture) => {
                 let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
                 let recording = wii_hw::gx::record::Recording::load(&bytes).ok_or("not a recorded frame")?;
@@ -363,6 +375,7 @@ impl Orders {
                     wii_hw::play_recording(&recording);
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
+                draw(false);
             }
             Order::Draws(folder) => return Ok(Some(Doing::Look(Some(Ask::Draws(folder)), (self.game.picture)(), MOST_SHOT))),
             Order::Memory(path) => std::fs::write(path, memory(mem).concat()).map_err(|e| e.to_string())?,
@@ -423,6 +436,8 @@ impl Orders {
                 self.lost = true;
             } else {
                 eprintln!("ctl: looped {times} times, until there was {end} {class}");
+                // (Something waited for in one of its rounds may not have come: the game is where the orders after it want it.)
+                self.lost = false;
             }
             self.looped = None;
         }
@@ -550,6 +565,15 @@ mod tests {
         let (sender, receiver) = sync_channel(16);
         lines.iter().for_each(|line| sender.send((*line).to_string()).unwrap());
         Orders { lines: receiver, doing: None, shaking: false, kept: Vec::new(), looped: None, lost: false, real: false, free: None, mem: Mem::new(), game: GAME }
+    }
+
+    #[test]
+    fn a_loop_that_ends_well_is_gone_on_from_whatever_a_round_of_it_lacked() {
+        let mut orders = told(&["A 3"]);
+        // (There is no MENU, which is what it goes round until.)
+        orders.looped = Some(("MENU".into(), true, vec!["until POPUP".into()], 1, None));
+        orders.lost = true;
+        assert_eq!((orders.next(10), orders.lost), (Some("A 3".into()), false));
     }
 
     #[test]

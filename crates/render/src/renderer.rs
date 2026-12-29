@@ -2799,6 +2799,8 @@ pub struct Renderer {
     /// [`Renderer::allow_between`]); and the last one shown was upscaled, or there is no upscaler.
     between_allowed: bool,
     upscaled_last: bool,
+    /// The last picture to be shown found no image of the screen free, and was left out.
+    left_out: bool,
     /// How long [`Renderer::wait_for_place`] waited for the next picture, for what measures it.
     waited_for_place: Duration,
     /// Reflex's or Anti-Lag's sleep for the next picture shown is over ([`Renderer::wait_for_place`]).
@@ -4404,6 +4406,7 @@ impl Renderer {
             epoch: 0,
             window: size,
             recreate: false,
+            left_out: false,
             unseen: false,
             #[cfg(not(any(windows, target_os = "macos")))]
             hint_taken: None,
@@ -6782,6 +6785,11 @@ impl Renderer {
         self.upscaled_last
     }
 
+    /// Whether the last picture to be shown was left out, on a screen slower than the game.
+    pub fn left_out(&self) -> bool {
+        self.left_out
+    }
+
     /// Development aid (`WII_DUMP_MOTION`): records the copy of the upscaler's last motion
     /// vectors and mask into their readback buffer, and returns their size.
     fn read_motion(&mut self, cmd: vk::CommandBuffer) -> Result<Option<vk::Extent2D>> {
@@ -7285,6 +7293,7 @@ impl Renderer {
             self.reflex_mark(vk::LatencyMarkerNV::SIMULATION_START);
             self.reflex_mark(vk::LatencyMarkerNV::SIMULATION_END);
             self.reflex_mark(vk::LatencyMarkerNV::RENDERSUBMIT_START);
+            self.left_out = false;
             if let Some(sc) = &self.swapchain {
                 let waiting = Instant::now();
                 self.turn_to(Stage::Image);
@@ -7306,7 +7315,7 @@ impl Renderer {
                             self.suboptimal();
                         }
                     }
-                    Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) if slow => {}
+                    Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) if slow => self.left_out = true,
                     Err(e) => match display_changed(e) {
                         Some(surface_lost) => {
                             self.recreate = true;

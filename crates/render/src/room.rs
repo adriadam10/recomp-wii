@@ -542,8 +542,9 @@ fn small_levels_sampler(word: u32) -> u32 {
     if !sampler::min_linear(word) {
         return word;
     }
-    // Linear between mips (mode 2), from the largest level to the smallest.
-    (word & !(3 << 5) & !(0xFF << 16) & !(0xFF << 24)) | 2 << 5 | SMALLEST_LEVEL << 16
+    // Linear in a level and between them (6), from the largest level to the smallest. (All three bits: one that reads several places of a
+    // slanted surface has a number of its own there, and would be left with none of the first bit.)
+    (word & !(7 << 5) & !(0xFF << 16) & !(0xFF << 24)) | 6 << 5 | SMALLEST_LEVEL << 16
 }
 
 /// Adds the levels a texture upload lacks, each half the one before, down to one texel. Colour
