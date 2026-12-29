@@ -19,6 +19,8 @@ Read this before changing recomp-wii with an AI agent. What it is and how it is 
 `cargo check --workspace` (what a port gets: the tests turn features on) and `cargo test --workspace`; the CI also runs the tests with
 `galaxy2`, and `crates/library` on Windows with the compiler it downloads (`WII_FETCH=1`).
 
+A shader changed in `crates/render/shaders` is compiled with `cargo run -p wii-shaders`; its test fails while one is out of date.
+
 A change in drawing, sound or timing is tried in a real game before it gets a tag.
 
 ## Conventions
