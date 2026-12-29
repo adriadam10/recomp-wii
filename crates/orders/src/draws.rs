@@ -72,6 +72,36 @@ impl Watch {
     }
 }
 
+/// Where each texture coordinate comes from: how it is made (XF 0x1040), the matrix it goes through, the one after it (0x1050,
+/// where they are on: 0x1012), and the size it is measured in (BP 0x30); and how the indirect textures move them (0x06-0x0E, 0x25-0x27).
+fn describe_coordinates(out: &mut String, frame: &Frame, draw: &Draw, bp: &[u32]) {
+    let xf = &frame.consts[draw.blocks.xf_regs as usize..][..0x58];
+    let rows = |at: u32| frame.consts[at as usize..][..12].iter().map(|&w| f32::from_bits(w)).collect::<Vec<_>>();
+    let _ = write!(out, "\n   projection {:?} kind {}", xf[0x20..0x26].iter().map(|&w| f32::from_bits(w)).collect::<Vec<_>>(), xf[0x26]);
+    for i in 0..(xf[0x3F] & 15) as usize {
+        let info = xf[0x40 + i];
+        let which = if i < 4 { xf[0x18] >> (6 + 6 * i) } else { xf[0x19] >> (6 * (i - 4)) } & 63;
+        let _ = write!(
+            out, "\n   coordinate {i}: made {info:05x} (three {}, in {}, kind {}, from {}) matrix {which}", info >> 1 & 1, info >> 2 & 1, info >> 4 & 7, info >> 7 & 31
+        );
+        if which < 0x3D {
+            let _ = write!(out, " {:?}", rows(draw.blocks.matrices + 4 * which));
+        }
+        if xf[0x12] & 1 != 0 {
+            let post = xf[0x50 + i];
+            let _ = write!(out, "\n      then {post:03x}");
+            if post & 63 < 0x3E {
+                let _ = write!(out, " {:?}", rows(draw.blocks.post + 4 * (post & 63)));
+            }
+        }
+        let _ = write!(out, " size {:06x} {:06x}", bp[0x30 + 2 * i], bp[0x31 + 2 * i]);
+    }
+    if bp[0] >> 16 & 7 != 0 {
+        let _ = write!(out, "\n   indirect: textures {:06x} scales {:06x} {:06x} matrices {:06x?}", bp[0x27], bp[0x25], bp[0x26], &bp[0x06..0x0F]);
+    }
+    let _ = write!(out, "\n   texture modes {:06x?}", (0..4).map(|i| bp[0x80 + i]).collect::<Vec<_>>());
+}
+
 fn describe(frame: &Frame, draw: &Draw) -> String {
     let mut out = format!("{:?} {} indices, state {:?}", draw.topology, draw.index_count, draw.state);
     if draw.geometry == 0 {
@@ -96,6 +126,7 @@ fn describe(frame: &Frame, draw: &Draw) -> String {
     for stage in 0..stages {
         let _ = write!(out, "\n   stage {stage}: colour {:06x} alpha {:06x} indirect {:06x}", bp[0xC0 + 2 * stage], bp[0xC1 + 2 * stage], bp[0x10 + stage]);
     }
+    describe_coordinates(&mut out, frame, draw, bp);
     let more = &frame.consts[draw.blocks.extra as usize..][..extra::SIZE];
     let _ = write!(out, "\n   constants' choice {:06x?}\n   colours {:?} constants {:?}", &bp[0xF6..0xFE], more[extra::COLORS..extra::KONST].iter().map(|&w| w as i32).collect::<Vec<_>>(), more[extra::KONST..extra::SIZE].iter().map(|&w| w as i32).collect::<Vec<_>>());
     out

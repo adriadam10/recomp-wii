@@ -12,6 +12,7 @@
 
 use crate::hash::{FastMap, hash_block};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// Memory is noted in pieces of this many bytes: textures and framebuffer copies lie on them.
 const PIECE: u32 = 32;
@@ -182,7 +183,18 @@ impl Recording {
 }
 
 /// Which frames to write, and the one being written.
+/// Where the next whole frame is written, for a test run that asks for one ([`ask`]).
+static ASKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The next whole frame is written to `file`.
+pub fn ask(file: PathBuf) {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+}
+
+#[derive(Default)]
 pub struct Recorder {
+    /// The file of the frame being written, if it was asked for.
+    file: Option<PathBuf>,
     folder: PathBuf,
     /// Shown frames to write, in order.
     frames: Vec<u64>,
@@ -194,20 +206,26 @@ impl Recorder {
         let folder = PathBuf::from(std::env::var_os("WII_RECORD")?);
         let mut frames: Vec<u64> = std::env::var("WII_RECORD_FRAMES").ok()?.split(',').filter_map(|n| n.trim().parse().ok()).collect();
         frames.sort_unstable();
-        Some(Box::new(Recorder { folder, frames, now: None }))
+        Some(Box::new(Recorder { folder, frames, ..Default::default() }))
+    }
+
+    /// One for a frame somebody asked for, if any did.
+    pub fn asked() -> Option<Box<Recorder>> {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).is_some().then(Default::default)
     }
 
     /// Frame `next` begins after a display copy. Returns whether it is to be written.
     pub fn wants(&mut self, next: u64) -> bool {
         self.frames.retain(|&n| n >= next);
-        self.frames.first() == Some(&next)
+        self.file = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.file.is_some() || self.frames.first() == Some(&next)
     }
 
     /// The frame being written is whole.
     pub fn finish(&mut self) {
         if let Some((number, recording)) = self.now.take() {
-            let file = self.folder.join(format!("{number:06}.dff"));
-            let _ = std::fs::create_dir_all(&self.folder);
+            let file = self.file.take().unwrap_or_else(|| self.folder.join(format!("{number:06}.dff")));
+            let _ = file.parent().map(std::fs::create_dir_all);
             match std::fs::write(&file, recording.save()) {
                 Ok(()) => eprintln!("[gx] frame {number} recorded: {} bytes of commands, {} pieces of memory", recording.commands.len(), recording.updates.len()),
                 Err(e) => eprintln!("[gx] frame {number} could not be recorded: {e}"),

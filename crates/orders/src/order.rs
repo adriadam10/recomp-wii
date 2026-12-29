@@ -27,6 +27,8 @@ pub enum Order {
     Keep(Option<(Place, Vec<u8>)>),
     Shot(PathBuf),
     Draws(PathBuf),
+    Frame(PathBuf),
+    PlayFrame(PathBuf, PathBuf),
     Memory(PathBuf),
     Sum,
     Real,
@@ -158,6 +160,11 @@ pub fn parse(line: &str, own: &[&str]) -> Option<Order> {
         ("keep", _) => Order::Keep(Some(written()?)),
         ("shot", path) if !path.is_empty() => Order::Shot(path.into()),
         ("draws", folder) if !folder.is_empty() => Order::Draws(folder.into()),
+        ("frame", path) if !path.is_empty() => Order::Frame(path.into()),
+        ("play", _) => {
+            let (file, picture) = rest.split_once(' ')?;
+            Order::PlayFrame(file.into(), picture.into())
+        }
         ("memory", path) if !path.is_empty() => Order::Memory(path.into()),
         ("sum", "") => Order::Sum,
         ("real", "") => Order::Real,
