@@ -67,9 +67,9 @@ ours)
     echo "$out" ;;
 one)  # (compare's own)
     n=$2 a=$frames/$2-port.png b=$frames/$2-dolphin.png
-    [ "$b" -nt "$frames/$n.dff" ] || "$me" dolphin "$frames/$n.dff" "$b" > /dev/null 2>&1 || { echo "9 9 $n: nothing of Dolphin's"; exit; }
+    [ "$b" -nt "$frames/$n.dff" ] || "$me" dolphin "$frames/$n.dff" "$b" > /dev/null 2>&1 || { echo "9 9 $n nothing of Dolphin's"; exit; }
     [ -n "${DRAWN:-}" ] || rm -f "$a"
-    [ -e "$a" ] || "$me" ours "$frames/$n.dff" "$a" > /dev/null 2>&1 || { echo "9 9 $n: nothing of ours"; exit; }
+    [ -e "$a" ] || "$me" ours "$frames/$n.dff" "$a" > /dev/null 2>&1 || { echo "9 9 $n nothing of ours"; exit; }
     rm -rf "$frames/$n-port.draws"; size=$(magick identify -format '%wx%h!' "$a")
     # (Blurred: one draws the edges softer than the other.)
     diff=$(magick "$b" -resize "$size" -blur 0x3 \( "$a" -blur 0x3 \) -metric MAE -compare -format '%[distortion]' info: 2> /dev/null)
@@ -88,7 +88,7 @@ compare)
     for name in "${names[@]}"; do [ "$frames/$name-dolphin.png" -nt "$frames/$name.dff" ] || { fetch_dolphin; break; }; done
     new=$(mktemp "$frames/result.XXXX"); trap 'rm -f "$new"' EXIT
     printf '%s\n' "${names[@]}" | xargs -P 4 -I{} "$me" one {} > "$new"
-    sort -rg "$new" | head -n 40
+    sort -rg "$new" | sed -n '1,40p'  # (`head` would leave before `sort` is done, and that ends the script.)
     # The frames not asked for keep what they had (lines: worst, mean, name, place), and those that have moved are said.
     all=$frames/result.txt; touch "$all"
     awk 'NR == FNR {worst[$3] = $1; mean[$3] = $2; next}
