@@ -455,6 +455,10 @@ pub fn install(mem: Mem, os: GuestOs, paths: Paths, on_attention: fn()) -> std::
         std::process::exit(101);
     }));
 
+    // For development: the textures the game shows, a file each, with the name packs and `wii_render::buttons` know them by.
+    if let Some(folder) = std::env::var_os("WII_DUMP_TEXTURES").filter(|folder| !folder.is_empty()) {
+        set_texture_dump(Some(wii_hd::dump::Dumper::start(folder.as_ref())?));
+    }
     set_clock();
     raise_timer_resolution();
     clock::on_change(|| self::machine().timers.clock_changed());

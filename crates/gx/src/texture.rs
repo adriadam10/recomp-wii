@@ -415,6 +415,18 @@ pub trait Replacements: Send + Sync {
     fn generation(&self) -> u64;
     /// Whether the texture stored under `key` is one that is repainted.
     fn replaces(&self, key: u64) -> bool;
+    /// The key of the texture that packs in Dolphin's format know as `name`, for one told by that instead: the only way to
+    /// tell one with a palette. (A name takes a look at all of its bytes, so it is asked for only if [`Self::by_name`].)
+    fn named(&self, _name: &TextureName) -> Option<u64> {
+        None
+    }
+    fn by_name(&self) -> bool {
+        false
+    }
+    /// How many times larger than the game's the texture is made, a side, before it is repainted. (One with levels never is.)
+    fn scale(&self, _key: u64) -> u32 {
+        1
+    }
     /// Repaints the texture: `rgba` holds its `levels` mip levels back to back, the first
     /// `width` by `height`. It may be the game's own or the HD pack's larger copy of it.
     fn repaint(&self, key: u64, width: u32, height: u32, levels: u32, rgba: &mut [u8]);
@@ -430,9 +442,11 @@ struct Entry {
     hd: Option<HdCopy>,
     /// The key the HD pack and the replacements know these bytes by.
     content: Option<u64>,
-    /// The texture was repainted (see [`Replacements`]), and the generation of the replacements
+    /// What packs in Dolphin's format know the texture by, if it was needed.
+    name: Option<TextureName>,
+    /// The key it was repainted by, if it was (see [`Replacements`]), and the generation of the replacements
     /// it was last painted in or looked up in.
-    repainted: bool,
+    repainted: Option<u64>,
     generation: Option<u64>,
     /// Frame the contents were last checked in, and how many times in a row they were the same.
     checked: u64,
@@ -539,10 +553,47 @@ fn decode_upload(
     repaint: Option<(&dyn Replacements, u64)>,
 ) -> TextureUpload {
     let (mut rgba, painted_mips) = decode_levels(key, data, palette);
-    if let Some((replacements, content)) = repaint {
-        replacements.repaint(content, key.width, key.height, key.levels, &mut rgba);
+    let (width, height) = repaint.map_or((key.width, key.height), |(replacements, by)| repaint_levels(replacements, by, key, &mut rgba));
+    TextureUpload { id, width, height, levels: key.levels, painted_mips, rgba, hd, content }
+}
+
+/// Repaints a texture's levels, made larger first if `replacements` want it so. Returns its size.
+fn repaint_levels(replacements: &dyn Replacements, by: u64, key: &TextureKey, rgba: &mut Vec<u8>) -> (u32, u32) {
+    let scale = if key.levels <= 1 { replacements.scale(by).max(1) } else { 1 };
+    if scale > 1 {
+        *rgba = enlarged(rgba, key.width, key.height, scale);
     }
-    TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd, content }
+    let (width, height) = (key.width * scale, key.height * scale);
+    replacements.repaint(by, width, height, key.levels, rgba);
+    (width, height)
+}
+
+/// A picture `scale` times larger, as the graphics card shows the small one: each point between the four nearest.
+fn enlarged(rgba: &[u8], width: u32, height: u32, scale: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let along = |at: u32, len: usize| {
+        let from = ((at as f32 + 0.5) / scale as f32 - 0.5).clamp(0.0, (len - 1) as f32);
+        (from as usize, (from as usize + 1).min(len - 1), from.fract())
+    };
+    let mut out = Vec::with_capacity(rgba.len() * (scale * scale) as usize);
+    for y in 0..height * scale {
+        let (y0, y1, down) = along(y, h);
+        for x in 0..width * scale {
+            let (x0, x1, right) = along(x, w);
+            for c in 0..4 {
+                let at = |x: usize, y: usize| f32::from(rgba[(y * w + x) * 4 + c]);
+                let across = |y: usize| at(x0, y) + (at(x1, y) - at(x0, y)) * right;
+                out.push((across(y0) + (across(y1) - across(y0)) * down).round() as u8);
+            }
+        }
+    }
+    out
+}
+
+/// The key `replacements` repaint a texture by, if they do.
+fn repainted_by(replacements: Option<&dyn Replacements>, content: Option<u64>, name: Option<&TextureName>) -> Option<u64> {
+    let replacements = replacements?;
+    content.filter(|key| replacements.replaces(*key)).or_else(|| replacements.named(name?))
 }
 
 type TextureLog = Option<std::sync::Mutex<(std::fs::File, HashSet<(u64, u32, bool)>)>>;
@@ -641,7 +692,7 @@ impl TextureCache {
     /// The name texture packs in Dolphin's format know a texture by, when a pack is used or
     /// textures are dumped. `palette` is palette memory from where the texture's own starts.
     fn dolphin_name(&self, key: &TextureKey, data: &[u8], palette: &[u8]) -> Option<TextureName> {
-        if self.community.is_none() && self.dump.is_none() {
+        if self.community.is_none() && self.dump.is_none() && !self.replacements.as_ref().is_some_and(|r| r.by_name()) {
             return None;
         }
         let base = data.get(..level_size(key.format, key.width, key.height) as usize)?;
@@ -736,7 +787,7 @@ impl TextureCache {
             // texture when the replacements have come to name it.
             let stale = e.generation != generation && {
                 e.generation = generation;
-                e.repainted || e.content.zip(replacements.as_deref()).is_some_and(|(k, r)| r.replaces(k))
+                e.repainted.is_some() || repainted_by(replacements.as_deref(), e.content, e.name.as_ref()).is_some()
             };
             let changed = stale
                 || e.checked != frame && {
@@ -753,7 +804,7 @@ impl TextureCache {
                 self.next_id += 1;
                 let id = self.next_id;
                 e.ids[variant] = Some(id);
-                let repaint = replacements.as_deref().zip(e.content.filter(|_| e.repainted));
+                let repaint = replacements.as_deref().zip(e.repainted);
                 uploads.push(decode_upload(id, &key, data, palette, hd, e.content, repaint));
                 return id;
             }
@@ -799,15 +850,13 @@ impl TextureCache {
         // texture with painted levels, the one the built pack knows it by is its painted copy's.)
         let known_as = if painted_mips.any() { built } else { content };
         let hd_copy = community.map(|file| HdCopy::Community { file, content: known_as, fall_back: true }).or(built.map(HdCopy::Built));
-        let repainted = content.zip(replacements.as_deref()).filter(|(k, r)| r.replaces(*k)).is_some_and(|(k, r)| {
-            r.repaint(k, key.width, key.height, key.levels, &mut rgba);
-            true
-        });
+        let repainted = repainted_by(replacements.as_deref(), content, name.as_ref());
+        let (width, height) = replacements.as_deref().zip(repainted).map_or((key.width, key.height), |(r, by)| repaint_levels(r, by, &key, &mut rgba));
         let (variant, hd) = copies.pick(hd_copy);
         let mut ids = [None; 3];
         ids[variant] = Some(id);
-        uploads.push(TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd, content });
-        self.entries.insert(key, Entry { hash, ids, hd: hd_copy, content, repainted, generation, checked: frame, steady: 0, used: frame });
+        uploads.push(TextureUpload { id, width, height, levels: key.levels, painted_mips, rgba, hd, content });
+        self.entries.insert(key, Entry { hash, ids, hd: hd_copy, content, name, repainted, generation, checked: frame, steady: 0, used: frame });
         id
     }
 
@@ -1120,6 +1169,53 @@ mod tests {
         let mut plain_cache = TextureCache::default();
         plain_cache.resolve(key, &data, &[], Copies::None, 1, &mut up, &mut ev);
         assert!(up[4].rgba.iter().all(|&b| b == 1));
+    }
+
+    /// Knows one texture by its name, and wants it three times larger.
+    struct ByName(TextureName);
+
+    impl Replacements for ByName {
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn replaces(&self, _key: u64) -> bool {
+            false
+        }
+        fn by_name(&self) -> bool {
+            true
+        }
+        fn named(&self, name: &TextureName) -> Option<u64> {
+            (*name == self.0).then_some(5)
+        }
+        fn scale(&self, _key: u64) -> u32 {
+            3
+        }
+        fn repaint(&self, key: u64, width: u32, height: u32, _levels: u32, rgba: &mut [u8]) {
+            assert_eq!((key, width, height, rgba.len()), (5, 24, 12, 24 * 12 * 4));
+            rgba[..4].fill(77);
+        }
+    }
+
+    #[test]
+    fn a_texture_with_a_palette_is_repainted_by_its_name_and_larger() {
+        let key = TextureKey { address: 0x1000, width: 8, height: 4, format: format::C8, levels: 1, mipmapped: false, tlut: 0 };
+        let data = vec![1u8; 32];
+        let (palette, other) = ([0x11u8; 512], [0x22u8; 512]);
+        let mut cache = TextureCache::default();
+        cache.set_replacements(Some(Arc::new(ByName(dolphin_name(&key, &data, &palette)))));
+        let (mut up, mut ev) = (Vec::new(), Vec::new());
+        cache.resolve(key, &data, &palette, Copies::None, 1, &mut up, &mut ev);
+        assert_eq!((up[0].width, up[0].height, &up[0].rgba[..4]), (24, 12, &[77u8; 4][..]));
+        assert!(up[0].rgba[4..].chunks_exact(4).all(|p| p == &up[0].rgba[4..8]), "the rest is the game's, larger");
+        // The same picture in other colours is another texture.
+        cache.resolve(TextureKey { address: 0x2000, ..key }, &data, &other, Copies::None, 1, &mut up, &mut ev);
+        assert_eq!((up[1].width, up[1].height), (8, 4));
+    }
+
+    #[test]
+    fn a_larger_picture_goes_from_one_texel_to_the_next() {
+        let out = enlarged(&[0, 0, 0, 0, 100, 100, 100, 100], 2, 1, 2);
+        assert_eq!(out.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(), [0, 25, 75, 100, 0, 25, 75, 100]);
     }
 
     /// A folder for a test's files, empty.

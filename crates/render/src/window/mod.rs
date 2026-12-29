@@ -726,6 +726,7 @@ impl Menu {
         self.next_poll = now + MENU_POLL;
         // The game's button prompts follow the device in use and its bindings.
         crate::prompts::follow_input();
+        crate::buttons::follow_input();
         for pointer in MENU_POINTER.with(|p| std::mem::take(&mut *p.borrow_mut())) {
             self.menu.pointer(pointer);
         }

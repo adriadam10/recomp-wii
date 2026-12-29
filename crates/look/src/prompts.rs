@@ -27,6 +27,8 @@ use wii_settings::{
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+mod drawn;
+
 // ---------------------------------------------------------------------------------------------
 // What is shown
 // ---------------------------------------------------------------------------------------------
@@ -709,7 +711,7 @@ pub struct Art {
     ink: [u8; 3],
     /// The pictures made so far: by what they show, and whether for a line of its own (see
     /// [`Art::hint`]).
-    made: Mutex<HashMap<(Symbol, bool), Bitmap>>,
+    made: Mutex<HashMap<(Symbol, Room), Bitmap>>,
 }
 
 const WHITE: [u8; 3] = [246, 247, 250];
@@ -733,6 +735,33 @@ fn face_color(kind: PadKind, button: PadButton) -> Option<[u8; 3]> {
         (PadKind::PlayStation, PadButton::North) => [38, 150, 124],
         _ => return None,
     })
+}
+
+/// What is printed on some keys beside their names: [`drawn`] has them, and a game's fonts do not.
+const SPACE: char = '\u{2423}';
+const SHIFT: char = '\u{21E7}';
+const TAB: char = '\u{21E5}';
+
+/// A key's name, or its mark if it has a short one.
+fn key_mark(key: Key) -> (&'static str, Option<&'static str>) {
+    match key {
+        Key::Space => ("\u{2423}", None),
+        Key::ShiftLeft => ("\u{21E7}", None),
+        Key::ShiftRight => ("R", Some("\u{21E7}")),
+        Key::Tab => ("\u{21E5}", None),
+        other => key_label(other),
+    }
+}
+
+/// What a picture is made for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Room {
+    /// The place of a button of the game's.
+    Cell,
+    /// A line of its own ([`Art::hint`]).
+    Line,
+    /// So small a place that a word is not read in it.
+    Little,
 }
 
 /// What a key says on its cap: one or two short lines.
@@ -857,24 +886,25 @@ impl Art {
 
     /// The picture for `symbol`, cropped to its art, as wide at most as a picture font cell.
     pub fn symbol(&self, symbol: Symbol) -> Bitmap {
-        self.made(symbol, false)
+        self.made(symbol, Room::Cell)
     }
 
     /// The picture for `symbol` where it stands by itself and not in a font cell (a menu's
     /// hint): a key with a word on it may be as wide as the word needs, so the word is larger.
     pub fn hint(&self, symbol: Symbol) -> Bitmap {
-        self.made(symbol, matches!(symbol, Symbol::Input(InputBind::Key(_))))
+        self.made(symbol, if matches!(symbol, Symbol::Input(InputBind::Key(_))) { Room::Line } else { Room::Cell })
     }
 
-    fn made(&self, symbol: Symbol, roomy: bool) -> Bitmap {
-        if let Some(made) = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(&(symbol, roomy)) {
+    fn made(&self, symbol: Symbol, room: Room) -> Bitmap {
+        if let Some(made) = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(&(symbol, room)) {
             return made.clone();
         }
-        let picture = match (symbol, roomy) {
-            (Symbol::Input(InputBind::Key(key)), true) => self.key(key_label(key), self.cell.0 * 2, 0.86),
+        let picture = match (symbol, room) {
+            (Symbol::Input(InputBind::Key(key)), Room::Line) => self.key(key_label(key), self.cell.0 * 2, 0.86),
+            (Symbol::Input(InputBind::Key(key)), Room::Little) => self.key(key_mark(key), self.cell.0, 0.62),
             _ => self.draw(symbol),
         };
-        self.made.lock().unwrap_or_else(|e| e.into_inner()).insert((symbol, roomy), picture.clone());
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).insert((symbol, room), picture.clone());
         picture
     }
 
@@ -901,7 +931,12 @@ impl Art {
     /// `symbol` as a whole picture of `width` by `height`, filling what `covered` of it the
     /// picture it replaces filled (a layout's button picture).
     pub fn picture_with(&self, symbol: Symbol, width: u32, height: u32, covered: Bounds) -> Bitmap {
-        Self::fitted(&self.symbol(symbol), width, height, covered)
+        self.picture_sized(symbol, width, height, covered, false)
+    }
+
+    /// The same, and if it is `little` on the screen, a key whose name would not be read there has what is printed beside it.
+    pub fn picture_sized(&self, symbol: Symbol, width: u32, height: u32, covered: Bounds, little: bool) -> Bitmap {
+        Self::fitted(&self.made(symbol, if little { Room::Little } else { Room::Cell }), width, height, covered)
     }
 
     /// [`Art::picture_with`] where `symbol` stands for one push of a stick (on a card that shows

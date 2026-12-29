@@ -9,6 +9,7 @@
 extern crate wii_runtime;
 
 mod anti_lag;
+pub mod buttons;
 mod entry_split;
 mod exact;
 mod fit;

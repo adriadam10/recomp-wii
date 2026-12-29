@@ -2,6 +2,18 @@
 
 use crate::own;
 use std::path::Path;
+use wii_settings::PromptStyle;
+
+/// What the setting `buttons` can be, by its number: whose buttons the game shows.
+const BUTTONS: [PromptStyle; 7] = [
+    PromptStyle::Auto,
+    PromptStyle::Xbox,
+    PromptStyle::PlayStation,
+    PromptStyle::Switch,
+    PromptStyle::Keyboard,
+    PromptStyle::Wii,
+    PromptStyle::Steam,
+];
 
 /// The player's settings. A key that is missing or has another value than those of
 /// `recomplauncher.json` takes its default: the picture as the console gives it.
@@ -21,6 +33,8 @@ pub struct Settings {
     pub smooth: bool,
     /// The sound's, 0 to 100.
     pub volume: u32,
+    /// Whose buttons the game shows, for a port that has them painted (`wii_render::buttons`).
+    pub buttons: PromptStyle,
     /// Look for a newer version of the program at each start.
     pub check_updates: bool,
     /// The port's own ([`crate::Menu::switches`]).
@@ -38,6 +52,7 @@ impl Default for Settings {
             vsync: true,
             smooth: false,
             volume: 100,
+            buttons: PromptStyle::Auto,
             check_updates: true,
             switches: own::get().switches.to_vec(),
         }
@@ -113,6 +128,7 @@ impl Settings {
             ("smooth", 0 | 1) => self.smooth = number == 1,
             ("check_updates", 0 | 1) => self.check_updates = number == 1,
             ("volume", 0..=100) => self.volume = number,
+            ("buttons", _) if (number as usize) < BUTTONS.len() => self.buttons = BUTTONS[number as usize],
             (_, 0 | 1) => match self.switches.iter_mut().find(|one| one.0 == key) {
                 Some(switch) => switch.1 = number == 1,
                 None => return false,
@@ -149,13 +165,13 @@ mod tests {
     fn what_the_file_does_not_say_is_as_on_the_console() {
         sample();
         assert_eq!(Settings::parse(""), Settings::default());
-        assert_eq!(Settings::parse("lines=481\nmsaa=x\nother=1\nlanguage=2\nfaster=2\n# a note"), Settings::default());
+        assert_eq!(Settings::parse("lines=481\nmsaa=x\nother=1\nlanguage=2\nfaster=2\nbuttons=7\n# a note"), Settings::default());
     }
 
     #[test]
     fn the_players_choices_are_read() {
         sample();
-        let read = Settings::parse("language=3\nfullscreen=1\nlines = 1080\nmsaa=4\nanisotropy=16\nvsync=0\nsmooth=1\nvolume=70\ncheck_updates=0\nfaster=0\n");
+        let read = Settings::parse("language=3\nfullscreen=1\nlines = 1080\nmsaa=4\nanisotropy=16\nvsync=0\nsmooth=1\nvolume=70\nbuttons=2\ncheck_updates=0\nfaster=0\n");
         let chosen = Settings {
             language: 3,
             fullscreen: true,
@@ -165,6 +181,7 @@ mod tests {
             vsync: false,
             smooth: true,
             volume: 70,
+            buttons: PromptStyle::PlayStation,
             check_updates: false,
             switches: vec![("faster", false)],
         };

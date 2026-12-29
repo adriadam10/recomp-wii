@@ -1653,6 +1653,11 @@ pub fn configure(settings: InputSettings) {
     });
 }
 
+/// Shows these buttons from now on, and leaves the rest of the options as they are.
+pub fn show_buttons(style: PromptStyle) {
+    with_host(|h| h.settings.prompts = style);
+}
+
 /// A key went down or up.
 pub fn key(key: Key, down: bool) {
     with_host(|h| {

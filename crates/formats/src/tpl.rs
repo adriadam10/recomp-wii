@@ -1,6 +1,7 @@
 //! TPL texture files, used by the game's 2D layouts (`timg/*.tpl` inside layout archives).
 
 use super::{Image, be, gxtex};
+use wii_hd::dolphin::{TextureName, texture_name};
 
 const MAGIC: u32 = 0x0020_AF30;
 const MAX_IMAGES: usize = 256;
@@ -52,6 +53,30 @@ pub fn key(data: &[u8]) -> Option<u64> {
     let pixels = data.get(be::u32(data, header + 8)? as usize..)?;
     let base = pixels.get(..gxtex::encoded_size(format, width, height)?)?;
     Some(wii_hd::texture_key(format, width, height, base, None))
+}
+
+/// The pictures of the file, each with the name packs in Dolphin's format know it by. (Where the game samples it with a
+/// mipmap filter, the name it has there also says so.)
+pub fn named(data: &[u8]) -> Vec<(TextureName, Image)> {
+    let (Some(count), Some(table)) = (be::u32(data, 4), be::u32(data, 8)) else { return Vec::new() };
+    if !is_tpl(data) || count as usize > MAX_IMAGES {
+        return Vec::new();
+    }
+    (0..count as usize).filter_map(|i| Some((name_one(data, table as usize + i * 8)?, decode_one(data, table as usize + i * 8)?))).collect()
+}
+
+fn name_one(data: &[u8], entry: usize) -> Option<TextureName> {
+    let header = be::u32(data, entry)? as usize;
+    let (height, width, format) = (be::u16(data, header)? as u32, be::u16(data, header + 2)? as u32, be::u32(data, header + 4)?);
+    let base = data.get(be::u32(data, header + 8)? as usize..)?.get(..gxtex::encoded_size(format, width, height)?)?;
+    let palette = if gxtex::is_indexed(format) {
+        let palette_header = be::u32(data, entry + 4)? as usize;
+        let count = be::u16(data, palette_header)? as usize;
+        data.get(be::u32(data, palette_header + 8)? as usize..)?.get(..count * 2)?
+    } else {
+        &[]
+    };
+    texture_name(format, width, height, false, base, palette)
 }
 
 fn decode_one(data: &[u8], entry: usize) -> Option<Image> {
@@ -126,6 +151,16 @@ mod tests {
         assert_eq!(images[1].format, gxtex::I4);
         assert_eq!(images[1].rgba, grey);
         assert!((images[1].coverage() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_picture_has_the_name_its_bytes_have_in_the_console() {
+        let px = checker(8, 8, [255, 255, 255, 255], [0, 0, 0, 0]);
+        let spec = || TextureSpec { name: "a", width: 8, height: 8, format: gxtex::RGBA8, rgba: &px };
+        let named = named(&tpl_build(&[spec(), spec()]));
+        assert_eq!(named.len(), 2);
+        assert!(named[0].0.full().starts_with("tex1_8x8_") && named[0].0.full().ends_with("_6"), "{}", named[0].0.full());
+        assert_eq!((&named[0].0, &named[0].1.rgba), (&named[1].0, &px));
     }
 
     #[test]

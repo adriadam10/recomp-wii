@@ -23,6 +23,8 @@ wii-presence = { path = "../presence" }
 # Plain egui: the launcher paints it through eframe and wgpu, the game through its own Vulkan
 # renderer (`wii-render`'s painter).
 egui = { version = "0.29", default-features = false, features = ["bytemuck", "default_fonts"] }
+# The letters on the buttons drawn for a game whose own art is not known.
+ab_glyph = "0.2"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

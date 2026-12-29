@@ -19,7 +19,7 @@ There is no processor emulation, neither an interpreter nor a JIT, and nothing o
 | `library` | Compiles that on the player's machine into a library, with a Rust compiler it downloads if there is none, and opens it |
 | `runtime` | The processor's registers and the memory, for the translated code |
 | `hw` | The system: IOS, files, saves, interrupts, threads, Riivolution mods, crash reports |
-| `gx`, `render`, `hd` | Reads the graphics commands and draws them with Vulkan; texture packs |
+| `gx`, `render`, `hd` | Reads the graphics commands and draws them with Vulkan; texture packs; the player's buttons in the game's pictures |
 | `audio` | The AX and JAudio sound programs, and the output |
 | `input`, `settings`, `xr`, `sdl` | Keyboard, mouse, gamepads and real Wii Remotes; the player's settings; VR; SDL 3 |
 | `look`, `formats`, `assets`, `j3d` | FaceShip's menu, and readers for the files it is drawn with |
@@ -54,6 +54,12 @@ wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.4.4" }
    `recomplauncher.json`: a test with `wii_menu::unread_options` says whether one is not read. A package of the port carries the notices of
    recomp-menu, Dear ImGui and Nunito, all in `third_party/recomp-menu`. Another menu is given by `wii_render::pause::set_pause_menu`;
    without either, it is FaceShip's.
+8. The buttons in the game's pictures, as those of what the player uses (Xbox, PlayStation, Switch or Steam pad, or the keyboard, under
+   their bindings): `wii_hw::set_texture_replacements(Some(wii_render::buttons::install(Buttons { … })?))`, with a list of which textures
+   show them and where, in the format that `crates/render/src/buttons.rs` explains. The textures come out of the game's files with
+   wii-formats' example `textures`, or of the game as it is played with `WII_DUMP_TEXTURES=FOLDER`, only while it draws (`drawing on`
+   in a file of orders); wii-render's example `buttons` shows what becomes of each. The setting is `buttons` in `recomplauncher.json`,
+   and goes to `InputSettings::prompts` and, as it changes, to `wii_input::show_buttons`.
 
 lo12-recomp is a whole example. What only *Super Mario Galaxy 2* has is behind the feature `galaxy2` of `input`, `look`, `presence` and
 `render`, which is off.

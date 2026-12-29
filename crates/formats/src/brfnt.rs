@@ -81,6 +81,18 @@ struct Widths {
 /// The key the HD texture pack knows each of a font's sheets by (`wii_hd::texture_key`): the
 /// key the game's renderer computes for the same bytes when the game uploads a sheet.
 pub fn sheet_keys(data: &[u8]) -> Option<Vec<u64>> {
+    let (format, width, height, sheets) = stored_sheets(data)?;
+    Some(sheets.into_iter().map(|sheet| wii_hd::texture_key(format, width, height, sheet, None)).collect())
+}
+
+/// The name packs in Dolphin's format know each of a font's sheets by.
+pub fn sheet_names(data: &[u8]) -> Option<Vec<wii_hd::dolphin::TextureName>> {
+    let (format, width, height, sheets) = stored_sheets(data)?;
+    sheets.into_iter().map(|sheet| wii_hd::dolphin::texture_name(format, width, height, false, sheet, &[])).collect()
+}
+
+/// The sheets as they are stored: their format, width and height, and each one's bytes.
+fn stored_sheets(data: &[u8]) -> Option<(u32, u32, u32, Vec<&[u8]>)> {
     if data.get(..4)? != b"RFNT" || be::u16(data, 4)? != 0xFEFF {
         return None;
     }
@@ -94,12 +106,13 @@ pub fn sheet_keys(data: &[u8]) -> Option<Vec<u64>> {
         return None;
     }
     let size = gxtex::encoded_size(format, width, height)?;
-    (0..sheet_count)
+    let sheets: Option<Vec<&[u8]>> = (0..sheet_count)
         .map(|i| {
             let start = sheet_data.checked_add(i.checked_mul(sheet_size)?)?;
-            Some(wii_hd::texture_key(format, width, height, data.get(start..start.checked_add(size)?)?, None))
+            data.get(start..start.checked_add(size)?)
         })
-        .collect()
+        .collect();
+    Some((format, width, height, sheets?))
 }
 
 /// Parses a font. `None` if the data is not a BRFNT or its tables are inconsistent.

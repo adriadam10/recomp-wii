@@ -7,4 +7,4 @@
 | [wiikit](https://github.com/vs-sr-dev/wiikit) | MIT ([notice](licences/wiikit.txt)) | `a60fb59` (12/11/2026) | Ported to Rust: RSO modules (`crates/recomp/src/module.rs`, `crates/runtime/src/module.rs`) and the AX sound program (`crates/audio/src/ax.rs`) |
 | [Dolphin](https://github.com/dolphin-emu/dolphin) | GPL-2.0-or-later | free DSP ROM v0.4 | `crates/audio/src/ax_coefficients.bin`, the resampler's filter table |
 | [recomp-update](https://github.com/adriadam10/recomp-update) | MIT | `v0.1.0` | A dependency: the download of the Rust compiler, and the update of the port's own program |
-| [recomp-menu](https://github.com/adriadam10/recomp-menu) | MIT | submodule | The screens of `crates/menu` (`third_party/recomp-menu`), with Dear ImGui (MIT) and Nunito (OFL-1.1): their notices go in a port's package |
+| [recomp-menu](https://github.com/adriadam10/recomp-menu) | MIT | submodule | The screens of `crates/menu` (`third_party/recomp-menu`), with Dear ImGui (MIT) and Nunito (OFL-1.1), whose letters the buttons of `crates/look/src/prompts/drawn.rs` have too: their notices go in a port's package |
