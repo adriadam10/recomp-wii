@@ -340,6 +340,9 @@ impl Default for Bus {
     }
 }
 
+/// How often a buffer of sound the game is late to queue is looked for, in guest nanoseconds.
+const LATE_LOOK: u64 = 250_000;
+
 impl Machine {
     /// Called by the timer thread at the start of each video field.
     pub(crate) fn video_field(&self) {
@@ -351,8 +354,17 @@ impl Machine {
     /// Called by the timer thread when the audio DMA has played out a buffer.
     pub(crate) fn audio_frame(&self, due: u64) {
         let mut dsp = self.bus.dsp.lock().unwrap();
-        if dsp.audio_dma_enabled {
-            self.start_audio_buffer(&mut dsp, due);
+        if !dsp.audio_dma_enabled {
+            return;
+        }
+        // (By steps the game is never late: its clock waits for it.)
+        if crate::steps::date().is_some() {
+            return self.start_audio_buffer(&mut dsp, due);
+        }
+        let now = clock::now();
+        match dsp.next_audio_buffer(due, now) {
+            Some(due) => self.start_audio_buffer(&mut dsp, due),
+            None => self.timers.schedule(Event::AudioFrame, now + LATE_LOOK),
         }
     }
 
@@ -367,7 +379,8 @@ impl Machine {
         let period = frames.max(8) as u64 * 1_000_000_000 / rate as u64;
         let next = at + period;
         let now = clock::now();
-        self.timers.schedule(Event::AudioFrame, if next > now { next } else { now + period });
+        // (A little behind, the next ones come sooner, until they are in time again.)
+        self.timers.schedule(Event::AudioFrame, if next + crate::dsp::LATE_MOST > now { next } else { now + period });
         if let Some(sink) = self.bus.audio_sink.lock().unwrap().as_mut() {
             // Big-endian stereo samples, right channel first.
             // (Silence for a buffer the game did not queue: see `Dsp::start_audio_buffer`.)

@@ -55,6 +55,10 @@ struct Upload {
     length: u32,
 }
 
+/// How late, in guest nanoseconds, the game may be to queue a buffer of sound before there is silence in its place: well
+/// under what is kept queued for the speakers (`wii-audio`, output.rs).
+pub const LATE_MOST: u64 = 20_000_000;
+
 /// The buffer the audio DMA is playing.
 #[derive(Clone, Copy)]
 struct AudioBuffer {
@@ -83,6 +87,8 @@ pub struct Dsp {
     /// started; and how many buffers in a row have started without, each one played before.
     queued: bool,
     missed: u32,
+    /// When the buffer the game is late to queue was due (see [`Dsp::next_audio_buffer`]).
+    late_since: Option<u64>,
     /// What the program makes of the back buffers (see [`Surround`]), and with
     /// [`Surround::Rear`], its back channels waiting for the audio interface.
     surround: Surround,
@@ -107,6 +113,7 @@ impl Dsp {
             logged_dma: (0, 0),
             queued: false,
             missed: 0,
+            late_since: None,
             surround: Surround::Off,
             rear: RearMatch::default(),
             rear_loudest: 0,
@@ -253,6 +260,20 @@ impl Dsp {
         }
     }
 
+    /// A buffer is due at the guest time `due`, and it is `now`: when it was to start, if it can; `None` while the game has
+    /// not queued it and may still do so. A buffer lasts a few milliseconds, and a game that loads something is later than
+    /// that to queue one now and then: its sound is not lost, only late, and there is enough of it on its way to the
+    /// speakers for nobody to hear. (Silence in its place was a click.) Once one is given up, the game may have stopped
+    /// queueing, and the next are not waited for.
+    pub fn next_audio_buffer(&mut self, due: u64, now: u64) -> Option<u64> {
+        let since = *self.late_since.get_or_insert(due);
+        if !self.queued && self.missed == 0 && now < since + LATE_MOST {
+            return None;
+        }
+        self.late_since = None;
+        Some(since)
+    }
+
     /// The audio DMA moves on to the buffer in its start-address and length registers (at the
     /// guest time `started`, playing at `rate` samples a second) and raises its interrupt so
     /// the game can queue the next one. Returns the buffer's address and length in 32-byte
@@ -268,6 +289,7 @@ impl Dsp {
             log_at!(1, "[dsp] audio DMA: buffers of {} samples at {rate} Hz", blocks * 8);
         }
         self.audio_buffer = Some(AudioBuffer { started, blocks, rate });
+        self.late_since = None;
         self.control |= CSR_AID_INT;
         let queued = std::mem::replace(&mut self.queued, false);
         if !queued {
@@ -517,5 +539,24 @@ mod tests {
         assert_eq!(dsp.missed, 0);
         dsp.write16(0x36, 0x8000 | 70, mem);
         assert!(dsp.start_audio_buffer(now, 32_000).2);
+    }
+
+    #[test]
+    fn a_buffer_queued_a_little_late_is_waited_for() {
+        let mem = Mem::new();
+        let mut dsp = Dsp::new();
+        dsp.write16(0x36, 0x8000 | 70, mem);
+        assert_eq!(dsp.next_audio_buffer(100, 100), Some(100), "queued in time");
+        dsp.start_audio_buffer(100, 32_000);
+        assert_eq!(dsp.next_audio_buffer(200, 210), None);
+        assert_eq!(dsp.next_audio_buffer(300, 300), None);
+        dsp.write16(0x36, 0x8000 | 70, mem);
+        assert_eq!(dsp.next_audio_buffer(400, 400), Some(200), "it starts as if it had been in time");
+        dsp.start_audio_buffer(200, 32_000);
+        // Never queued: given up, and the next one is not waited for.
+        assert_eq!(dsp.next_audio_buffer(500, 500), None);
+        assert_eq!(dsp.next_audio_buffer(600, 500 + LATE_MOST), Some(500));
+        dsp.start_audio_buffer(500, 32_000);
+        assert_eq!(dsp.next_audio_buffer(700, 700), Some(700));
     }
 }
