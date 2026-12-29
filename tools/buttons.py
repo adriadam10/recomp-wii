@@ -17,10 +17,11 @@ tex1_WxH[_m]_HASH[_PALETTE]_FORMAT.png. It is game data, and so is all that this
   buttons.py boxes POINTS FOLDER LIST [--solid 110]   the list, from what was pointed at. POINTS: a line with the start of a HASH (and how many
         texels to leave round its pieces: 2), and under it BUTTON X,Y [shape|round|itself], for the piece at that point, or BUTTON =X,Y,W,H
   buttons.py language LIST FOLDER OTHER OUT [HAND]    the same buttons in the textures of another language (OTHER). Those that a text beside them
-        moved are said, and go in HAND: HASH BUTTON X Y W H to put one, HASH - BUTTON X Y to take one away
+        moved are said, and go in HAND: HASH BUTTON X Y W H to put one, HASH take BUTTON X Y to take one away
+  buttons.py named LIST FOLDER OUT                    the textures of LIST, each in the palette that shows its buttons best, by the name it has there
   buttons.py diff OUT.png BEFORE AFTER...             pictures of the same names in several folders: only where they differ, side by side
 
-Then `cargo run -p wii-render --example buttons -- LIST FOLDER OUT` shows what becomes of each.
+Then `cargo run -p wii-render --example buttons -- LIST NAMED OUT`, with the folder that `named` left, shows what becomes of each.
 """
 
 import argparse
@@ -40,13 +41,20 @@ PAGE = 2048  # texels a side: a larger page is shrunk by who looks at it
 Key = tuple[str, str, str]  # size, hash and format: the texture, whatever its palette
 
 
+def split(texture: str) -> tuple[Key, str] | None:
+    """What a texture's name says: which it is, and its palette ("" if it has none). None for its smaller levels and for other names."""
+    part = texture.removesuffix("_arb").replace("_m_", "_").split("_")
+    if part[0] != "tex1" or len(part) not in (4, 5) or part[-1].startswith("mip"):
+        return None
+    return (part[1], part[2], part[-1]), part[3] if len(part) == 5 else ""
+
+
 def textures(folder: str) -> dict[Key, dict[str, str]]:
-    """Every texture there: its file in each palette ("" if it has none)."""
+    """Every texture there: its file in each palette."""
     found: dict[Key, dict[str, str]] = {}
     for file in sorted(glob.glob(f"{folder}/**/*.png", recursive=True)):
-        part = Path(file).stem.replace("_m_", "_").split("_")
-        if part[0] == "tex1" and len(part) in (4, 5):
-            found.setdefault((part[1], part[2], part[-1]), {}).setdefault(part[3] if len(part) == 5 else "", file)
+        if said := split(Path(file).stem):
+            found.setdefault(said[0], {}).setdefault(said[1], file)
     return found
 
 
@@ -62,7 +70,7 @@ def name(key: Key, palettes: dict[str, str]) -> str:
 def begins(found: dict[Key, dict[str, str]], start: str) -> Key:
     keys = [key for key in found if key[1].startswith(start)]
     if len(keys) != 1:
-        sys.exit(f"{start}: {len(keys)} textures begin so")
+        sys.exit(f"{start}: {len(keys)} textures begin so{''.join(f'{chr(10)}  {" ".join(key)}' for key in keys)}")
     return keys[0]
 
 
@@ -71,14 +79,16 @@ def read_list(file: str) -> dict[Key, list[list[str]]]:
     for line in Path(file).read_text().splitlines():
         words = line.split("#")[0].split()
         if len(words) == 1:
-            part = words[0].split("_")
-            spots = out.setdefault((part[1], part[2], part[-1]), [])
+            if not (said := split(words[0])):
+                sys.exit(f"{file}: {words[0]} is no texture's name")
+            spots = out.setdefault(said[0], [])
         elif words:
             spots.append(words)
     return out
 
 
 def write_list(file: str, found: dict[Key, dict[str, str]], spots: dict[Key, list]) -> None:
+    spots = {key: buttons for key, buttons in spots.items() if buttons}  # (a texture with none makes the port refuse the list)
     with open(file, "w") as out:
         out.write("# The game's textures that show buttons, and where (recomp-wii, crates/render/src/buttons.rs).\n")
         for key, buttons in spots.items():
@@ -96,7 +106,7 @@ def best_blocks(item: tuple[Key, dict[str, str]]) -> tuple[Key, int, np.ndarray]
     key, palettes = item
     (width, height), block = size(key), 32
     out, best = np.zeros((height, width, 3)), np.full((height // block + 1, width // block + 1), -1.0)
-    for file in list(palettes.values())[:40]:
+    for file in palettes.values():
         picture = rgba(file)
         if picture.shape[:2] != (height, width):
             continue
@@ -129,11 +139,13 @@ def sheets(args: argparse.Namespace) -> None:
             page, pages, x, y, row = Image.new("RGB", (PAGE, PAGE)), pages + 1, 0, 0, 0
         page.paste(Image.fromarray(picture), (x, y))
         draw = ImageDraw.Draw(page)
-        draw.text((x + 3, y + 3), f"{key[1][:4]} x{palettes}", fill="yellow")
+        draw.text((x + 3, y + 3), f"{key[1][:6]} x{palettes}", fill="yellow")
         draw.rectangle((x, y, x + width - 1, y + height - 1), outline="yellow")
         x, row = x + width, max(row, height)
     page.save(f"{args.out}-{pages}.png")
-    print(f"{len(made)} textures on {pages + 1} sheets")
+    while (old := Path(f"{args.out}-{(pages := pages + 1)}.png")).exists():  # (of a longer run before)
+        old.unlink()
+    print(f"{len(made)} textures on sheets {args.out}-*.png")
 
 
 def zoom(args: argparse.Namespace) -> None:
@@ -192,7 +204,8 @@ def boxes(args: argparse.Namespace) -> None:
                 piece = np.bincount(near[near > 0]).argmax()
             x, y, w, h = (int(v) for v in stats[piece][:4])
             x, y, w, h = x - room, y - room, w + 2 * room, h + 2 * room
-        spots.append((button, x, y, w, h, *more))
+        left, top, (width, height) = max(0, x), max(0, y), size(key)
+        spots.append((button, left, top, min(width, x + w) - left, min(height, y + h) - top, *more))
     write_list(args.list, found, out)
 
 
@@ -211,23 +224,28 @@ def elsewhere(job: tuple) -> tuple[dict[Key, list], list[str]]:
     lost = []
     for button, *numbers in spots:
         x, y, w, h = map(int, numbers[:4])
-        shared = [p for p in mine if any(p in palettes for palettes in others.values())]
         best = []
-        for palette in sorted(shared, key=lambda p: -grey(mine[p])[y : y + h, x : x + w].std())[:1]:
-            piece = grey(mine[palette])[y : y + h, x : x + w]
-            for other, palettes in others.items():
-                if palette in palettes:
-                    off = cv2.matchTemplate(grey(palettes[palette]), piece, cv2.TM_SQDIFF) / (w * h)
-                    # Several alike (a row of the same A): the nearest to where it was
-                    ys, xs = np.nonzero(off <= off.min() + 2)
-                    near = np.argmin(abs(ys - y) + abs(xs - x))
-                    best.append((float(off.min()), other, int(xs[near]), int(ys[near])))
+        # One palette for all, the one that shows it most: in a poorer one of its own, a wrong texture beat the right one (3 of 56 buttons)
+        shared = [p for p in mine if any(p in palettes for palettes in others.values())]
+        palette = max(shared, key=lambda p: grey(mine[p])[y : y + h, x : x + w].std(), default=None)
+        for other, palettes in others.items():
+            if palette not in palettes:
+                continue
+            off = cv2.matchTemplate(grey(palettes[palette]), grey(mine[palette])[y : y + h, x : x + w], cv2.TM_SQDIFF) / (w * h)
+            # Several alike (a row of the same A): the nearest to where it was
+            ys, xs = np.nonzero(off <= off.min() + 2)
+            near = np.argmin(abs(ys - y) + abs(xs - x))
+            best.append((float(off.min()), other, int(xs[near]), int(ys[near])))
+        what = f"{key[1][:6]} {button} {x} {y} {w} {h}"
         if not best or min(best)[0] > 60:
-            lost.append(f"{key[1][:4]} {button} {x} {y} {w} {h}: not found")
+            lost.append(f"{what}: not found")
             continue
-        off, other, there_x, there_y = min(best)
+        best.sort()
+        off, other, there_x, there_y = best[0]
         if off > 3:
-            lost.append(f"{key[1][:4]} {button} {x} {y} {w} {h}: look at {other[1][:4]} {there_x} {there_y} (off by {off:.0f})")
+            lost.append(f"{what}: look at {other[1][:6]} {there_x} {there_y} (off by {off:.0f})")
+        if alike := [b[1][1][:6] for b in best[1:] if b[0] <= off + 2]:
+            lost.append(f"{what}: put in {other[1][:6]}, and it is the same in {' '.join(alike)}")
         found.setdefault(other, []).append((button, there_x, there_y, w, h, *numbers[4:]))
     return found, lost
 
@@ -236,7 +254,9 @@ def language(args: argparse.Namespace) -> None:
     mine, theirs, out = textures(args.folder), textures(args.other), {}
     jobs = []
     for key, spots in read_list(args.list).items():
-        if key not in theirs:  # (the same texture serves both)
+        if key not in mine:
+            print(f"{' '.join(key)}: not in {args.folder}")
+        elif key not in theirs:  # (the same texture serves both)
             others = {k: p for k, p in theirs.items() if k[0] == key[0] and k[2] == key[2] and k not in mine}
             jobs.append((key, spots, mine[key], others))
     with ProcessPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
@@ -247,11 +267,42 @@ def language(args: argparse.Namespace) -> None:
     for line in Path(args.hand).read_text().splitlines() if args.hand else []:
         if words := line.split("#")[0].split():
             spots = out.setdefault(begins(theirs, words[0]), [])
-            if words[1] == "-":
-                spots[:] = [s for s in spots if s[:3] != (words[2], int(words[3]), int(words[4]))]
+            if words[1] == "take":
+                left = [s for s in spots if s[:3] != (words[2], int(words[3]), int(words[4]))]
+                if len(left) == len(spots):
+                    print(f"{args.hand}: nothing to take: {line}")
+                spots[:] = left
             else:
                 spots.append((words[1], *map(int, words[2:6]), *words[6:]))
     write_list(args.out, theirs, out)
+
+
+def named(args: argparse.Namespace) -> None:
+    found = textures(args.folder)
+    Path(args.out).mkdir(parents=True, exist_ok=True)
+    for key, spots in read_list(args.list).items():
+        if key not in found:
+            print(f"{' '.join(key)}: not in {args.folder}")
+            continue
+
+        def shown(file: str, spots=spots) -> float:
+            texels, total = rgba(file), 0.0
+            for _, *numbers in spots:
+                x, y, w, h = map(int, numbers[:4])
+                piece = texels[y : y + h, x : x + w]
+                total += min(piece[..., :3].std(), 70) - 150 * abs((piece[..., 3] > 110).mean() - 0.75)
+            return total
+
+        Image.open(max(found[key].values(), key=shown)).save(Path(args.out) / f"{name(key, found[key])}.png")
+    print(args.out)
+
+
+def laid(file: Path) -> np.ndarray | None:
+    """A picture on the ground colour, so that a change in what is see-through is seen too."""
+    if (picture := cv2.imread(str(file), cv2.IMREAD_UNCHANGED)) is None or picture.ndim == 2 or picture.shape[2] == 3:
+        return cv2.imread(str(file))
+    alpha = picture[..., 3:] / 255
+    return (picture[..., :3] * alpha + np.array(GROUND[::-1]) * (1 - alpha)).astype("uint8")
 
 
 def diff(args: argparse.Namespace) -> None:
@@ -259,7 +310,7 @@ def diff(args: argparse.Namespace) -> None:
     names = sorted(set.intersection(*({f.name for f in folder.glob("*.png")} for folder in folders)))
     same, tiles = 0, []
     for file in names:
-        pictures = [cv2.imread(str(folder / file)) for folder in folders]
+        pictures = [laid(folder / file) for folder in folders]
         if any(p is None or p.shape != pictures[0].shape for p in pictures):
             print(file, "is not of one size")
             continue
@@ -308,6 +359,7 @@ def main() -> None:
     command(zoom, "out", "folder", "pieces+")
     command(boxes, "points", "folder", "list").add_argument("--solid", type=int, default=110)
     command(language, "list", "folder", "other", "out", "hand?")
+    command(named, "list", "folder", "out")
     command(diff, "out", "before", "after+")
     args = parser.parse_args()
     args.run(args)
