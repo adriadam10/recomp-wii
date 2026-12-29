@@ -21,7 +21,7 @@
 //! disc comes `round`: only the circle in its box is made up. A last word, `itself`, is for one that is not to be taken for another even
 //! while the port has them change places ([`Buttons::stands_for`]). A button that nothing does for the player stays as the game has it.
 //!
-//! A picture of a player's texture pack is left as its maker painted it.
+//! A picture of a player's texture pack is left as its maker painted it, and so are those of a port's own (`wii_hw::set_hd_pack`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -214,7 +214,11 @@ impl Painter {
             let across = |x: u32| x * picture.width / texture.width;
             let down = |y: u32| y * picture.height / texture.height;
             let place = Bounds { x0: across(spot.place.x0), y0: down(spot.place.y0), x1: across(spot.place.x1), y1: down(spot.place.y1) };
-            let (w, h) = (place.width().max(1), place.height().max(1));
+            // In the smallest levels nothing is left of a button, and one palette of many may be there to hide it.
+            if place.x0 >= place.x1 || place.y0 >= place.y1 || texture.any_palette && picture.is_clear(place) {
+                continue;
+            }
+            let (w, h) = (place.width(), place.height());
             // (A texel is left free around it: the next picture of the texture may start there.)
             let edge = (w / spot.place.width()).min(w / 4);
             let room = Bounds { x0: edge, y0: edge.min(h / 4), x1: w - edge, y1: h - edge.min(h / 4) };
@@ -376,6 +380,21 @@ mod tests {
         };
         assert_eq!(colours([0, 0, 0, 200]), 1);
         assert!(colours([255; 4]) > 1);
+        let mut hidden = [90, 90, 90, 0].repeat(32 * 32);
+        painter.repaint(0, 32, 32, 1, &mut hidden);
+        assert_eq!(hidden, [90, 90, 90, 0].repeat(32 * 32), "a palette that hides it");
+    }
+
+    #[test]
+    fn every_level_of_a_texture_is_painted_down_to_the_last() {
+        let painter = Painter::new(Buttons { pictures: "tex1_128x128_00000000000000ab_3\nA 64 40 24 40 round\nB 0 0 9 9\n", stands_for: |wii, _| wii }).unwrap();
+        painter.show(Prompts::Gamepad(PadKind::Xbox), InputSettings::default());
+        let texels: u32 = (0..8).map(|level| (128u32 >> level).pow(2)).sum();
+        let game = [20, 40, 160, 255].repeat(texels as usize);
+        let mut rgba = game.clone();
+        painter.repaint(0, 128, 128, 8, &mut rgba);
+        assert_ne!(rgba[128 * 128 * 4..][..64 * 64 * 4], game[128 * 128 * 4..][..64 * 64 * 4], "the second level too");
+        assert_eq!(rgba[rgba.len() - 4..], game[..4], "the last, of one texel, has no room for them");
     }
 
     #[test]

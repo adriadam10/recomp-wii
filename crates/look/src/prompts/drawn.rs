@@ -195,10 +195,20 @@ impl Bitmap {
         }
     }
 
+    /// What can be seen in `place`.
+    fn shown(&self, place: Bounds) -> impl Iterator<Item = [u8; 4]> {
+        let all = (place.y0..place.y1).flat_map(move |y| (place.x0..place.x1).map(move |x| (x, y)));
+        all.map(|(x, y)| self.at(x, y)).filter(|p| p[3] > 32)
+    }
+
+    /// Whether nothing can be seen in `place`.
+    pub fn is_clear(&self, place: Bounds) -> bool {
+        self.shown(place).next().is_none()
+    }
+
     /// The colour of all that shows in `place`, if it is of one.
     pub fn only_colour(&self, place: Bounds) -> Option<[u8; 4]> {
-        let all = (place.y0..place.y1).flat_map(|y| (place.x0..place.x1).map(move |x| (x, y)));
-        let mut shown = all.map(|(x, y)| self.at(x, y)).filter(|p| p[3] > 32);
+        let mut shown = self.shown(place);
         let first = shown.next()?;
         shown.try_fold(first, |solid, p| (0..3).all(|c| p[c].abs_diff(first[c]) < 24).then_some(if p[3] > solid[3] { p } else { solid }))
     }

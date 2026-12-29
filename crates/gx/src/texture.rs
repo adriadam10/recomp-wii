@@ -553,13 +553,14 @@ fn decode_upload(
     repaint: Option<(&dyn Replacements, u64)>,
 ) -> TextureUpload {
     let (mut rgba, painted_mips) = decode_levels(key, data, palette);
-    let (width, height) = repaint.map_or((key.width, key.height), |(replacements, by)| repaint_levels(replacements, by, key, &mut rgba));
+    let (width, height) = repaint.map_or((key.width, key.height), |(replacements, by)| repaint_levels(replacements, by, key, hd, &mut rgba));
     TextureUpload { id, width, height, levels: key.levels, painted_mips, rgba, hd, content }
 }
 
 /// Repaints a texture's levels, made larger first if `replacements` want it so. Returns its size.
-fn repaint_levels(replacements: &dyn Replacements, by: u64, key: &TextureKey, rgba: &mut Vec<u8>) -> (u32, u32) {
-    let scale = if key.levels <= 1 { replacements.scale(by).max(1) } else { 1 };
+/// (One that a pack's copy is to stand in for keeps the game's size, which the copy's levels are counted from.)
+fn repaint_levels(replacements: &dyn Replacements, by: u64, key: &TextureKey, hd: Option<HdCopy>, rgba: &mut Vec<u8>) -> (u32, u32) {
+    let scale = if key.levels <= 1 && hd.is_none() { replacements.scale(by).max(1) } else { 1 };
     if scale > 1 {
         *rgba = enlarged(rgba, key.width, key.height, scale);
     }
@@ -568,7 +569,8 @@ fn repaint_levels(replacements: &dyn Replacements, by: u64, key: &TextureKey, rg
     (width, height)
 }
 
-/// A picture `scale` times larger, as the graphics card shows the small one: each point between the four nearest.
+/// A picture `scale` times larger, each point between the four nearest, as the graphics card shows the small one; but what is
+/// see-through gives no colour to what is beside it.
 fn enlarged(rgba: &[u8], width: u32, height: u32, scale: u32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let along = |at: u32, len: usize| {
@@ -580,11 +582,14 @@ fn enlarged(rgba: &[u8], width: u32, height: u32, scale: u32) -> Vec<u8> {
         let (y0, y1, down) = along(y, h);
         for x in 0..width * scale {
             let (x0, x1, right) = along(x, w);
-            for c in 0..4 {
-                let at = |x: usize, y: usize| f32::from(rgba[(y * w + x) * 4 + c]);
-                let across = |y: usize| at(x0, y) + (at(x1, y) - at(x0, y)) * right;
-                out.push((across(y0) + (across(y1) - across(y0)) * down).round() as u8);
+            let near = [(x0, y0, (1.0 - right) * (1.0 - down)), (x1, y0, right * (1.0 - down)), (x0, y1, (1.0 - right) * down), (x1, y1, right * down)]
+                .map(|(x, y, share)| (&rgba[(y * w + x) * 4..][..4], share));
+            let solid: f32 = near.iter().map(|(texel, share)| f32::from(texel[3]) * share).sum();
+            for c in 0..3 {
+                let colour = |(texel, share): &(&[u8], f32)| f32::from(texel[c]) * if solid > 0.0 { f32::from(texel[3]) * share / solid } else { *share };
+                out.push(near.iter().map(colour).sum::<f32>().round() as u8);
             }
+            out.push(solid.round() as u8);
         }
     }
     out
@@ -851,8 +856,8 @@ impl TextureCache {
         let known_as = if painted_mips.any() { built } else { content };
         let hd_copy = community.map(|file| HdCopy::Community { file, content: known_as, fall_back: true }).or(built.map(HdCopy::Built));
         let repainted = repainted_by(replacements.as_deref(), content, name.as_ref());
-        let (width, height) = replacements.as_deref().zip(repainted).map_or((key.width, key.height), |(r, by)| repaint_levels(r, by, &key, &mut rgba));
         let (variant, hd) = copies.pick(hd_copy);
+        let (width, height) = replacements.as_deref().zip(repainted).map_or((key.width, key.height), |(r, by)| repaint_levels(r, by, &key, hd, &mut rgba));
         let mut ids = [None; 3];
         ids[variant] = Some(id);
         uploads.push(TextureUpload { id, width, height, levels: key.levels, painted_mips, rgba, hd, content });
@@ -1214,8 +1219,36 @@ mod tests {
 
     #[test]
     fn a_larger_picture_goes_from_one_texel_to_the_next() {
-        let out = enlarged(&[0, 0, 0, 0, 100, 100, 100, 100], 2, 1, 2);
-        assert_eq!(out.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(), [0, 25, 75, 100, 0, 25, 75, 100]);
+        let out = enlarged(&[0, 0, 0, 255, 100, 100, 100, 255], 2, 1, 2);
+        assert_eq!(out.chunks_exact(4).map(|p| (p[0], p[3])).collect::<Vec<_>>(), [(0, 255), (25, 255), (75, 255), (100, 255)].repeat(2));
+        // Black beside white that cannot be seen stays black.
+        let out = enlarged(&[0, 0, 0, 200, 255, 255, 255, 0], 2, 1, 2);
+        assert_eq!(out.chunks_exact(4).map(|p| (p[0], p[3])).collect::<Vec<_>>(), [(0, 200), (0, 150), (0, 50), (255, 0)].repeat(2));
+    }
+
+    #[test]
+    fn a_texture_that_a_pack_has_a_picture_of_is_not_made_larger() {
+        let key = TextureKey { address: 0, width: 8, height: 4, format: format::I8, levels: 1, mipmapped: false, tlut: 0 };
+        let size = |hd| decode_upload(1, &key, &[1; 32], &[], hd, None, Some((&Larger, 0)));
+        assert_eq!([size(None), size(Some(HdCopy::Community { file: 0, content: None, fall_back: true }))].map(|up| (up.width, up.height)), [(16, 8), (8, 4)]);
+    }
+
+    /// Wants every texture twice as large, and leaves it as it is.
+    struct Larger;
+
+    impl Replacements for Larger {
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn replaces(&self, _key: u64) -> bool {
+            true
+        }
+        fn scale(&self, _key: u64) -> u32 {
+            2
+        }
+        fn repaint(&self, _key: u64, width: u32, height: u32, _levels: u32, rgba: &mut [u8]) {
+            assert_eq!(rgba.len(), (width * height * 4) as usize);
+        }
     }
 
     /// A folder for a test's files, empty.
