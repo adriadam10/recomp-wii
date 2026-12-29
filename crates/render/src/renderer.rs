@@ -5724,9 +5724,11 @@ impl Renderer {
         let max_bias = self.gpu.limits.max_sampler_lod_bias;
         let (min_lod, max_lod, bias, mip_linear) = levels_of_detail(word, mip_linear, min, painted_mips, hd);
         // Anisotropic filtering sharpens textures seen at a slant; it only means something when
-        // the texture is filtered. Painted mip levels fade with the slant: it would undo that.
-        let anisotropy = f32::from(self.settings.anisotropy).min(self.gpu.limits.max_sampler_anisotropy);
-        let anisotropic = anisotropy > 1.0 && min && !painted_mips;
+        // the texture is filtered. Never less than the game asks for; and no more than that where the
+        // mip levels are painted: they fade with the slant, which more would undo.
+        let of_game = sampler::anisotropy(word);
+        let anisotropy = f32::from(if painted_mips { of_game } else { self.settings.anisotropy.max(of_game) }).min(self.gpu.limits.max_sampler_anisotropy);
+        let anisotropic = anisotropy > 1.0 && min;
         let info = vk::SamplerCreateInfo::default()
             .address_mode_u(address(sampler::wrap_s(word)))
             .address_mode_v(address(sampler::wrap_t(word)))
@@ -11969,6 +11971,22 @@ mod tests {
         };
         // The path's volumes and the darkening are no shadow: only the cut, and what follows it.
         assert_eq!(all(&draws), (vec![102, 103, 118], Some((51, true))));
+    }
+
+    #[test]
+    fn the_games_anisotropic_filtering_is_kept_only_where_all_is_linear() {
+        let ways = |mode0: u32| {
+            let s = sampler::pack(mode0, 0);
+            (sampler::anisotropy(s), sampler::mip_mode(s), sampler::min_linear(s), sampler::mag_linear(s), sampler::wrap_s(s))
+        };
+        // London 2012's pool, football pitch and stands, as they are in its registers.
+        assert_eq!(ways(0x10_01D5), (4, 2, true, true, 1));
+        assert_eq!(ways(0x09_C1DA), (2, 2, true, true, 2));
+        assert_eq!(ways(0x00_01D5), (1, 2, true, true, 1));
+        // One level, or the nearest one: read once, whatever the game asks.
+        assert_eq!(ways(0x10_0190), (1, 0, true, true, 0));
+        assert_eq!(ways(0x10_00B0), (1, 1, true, true, 0));
+        assert_eq!(ways(0x10_0150), (1, 2, false, true, 0));
     }
 
     #[test]

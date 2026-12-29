@@ -1145,17 +1145,33 @@ fn sample_alpha_at(map: u32, uv: vec2<f32>, lod: f32) -> f32 {
 //#endif
 }
 
+// How many places along its long way a pixel reads of a texture with sampling mode `mode`: more than
+// one only where everything is filtered linearly (see `sampler::anisotropy`).
+fn anisotropy_of(mode: u32) -> f32 {
+    let most = (mode >> 19u) & 3u;
+    return select(1.0, f32(1u << most), ((mode >> 5u) & 7u) == 6u && (most == 1u || most == 2u));
+}
+
 // The mip level the console picks for a pixel of its own here. It goes by the texels from a pixel to
 // the next, the most along either axis of the texture: to the next across or down, or, if the
 // texture's sampling mode says so (bit 8, as nearly all do), diagonally, over the longer of the
 // two diagonals. Its logarithm goes in a straight line from each power of two to the next, in
 // 16ths rounded down (here half a 16th is taken off instead, so no steps show). Measured on
 // Dolphin's software renderer with every level painted its own shade.
+//
+// Where the game has it filtered anisotropically, it goes by the texels along the pixel's short way,
+// or by a part of those along its long way if that is more places than the game has it read.
 fn console_lod(map: u32, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
     let size = map_size(map);
     let across = abs(ddx * size * bitcast<f32>(pc.native_x));
     let down = abs(ddy * size * bitcast<f32>(pc.native_y));
     let mode = bpr(select(0xA0u + map - 4u, 0x80u + map, map < 4u));
+    let places = anisotropy_of(mode);
+    if (places > 1.0) {
+        let long = max(length(across), length(down));
+        let short = min(length(across), length(down));
+        return log2(max(max(short, long / places), 1e-6));
+    }
     let step = select(max(across, down), across + down, ((mode >> 8u) & 1u) != 0u);
     let texels = max(max(step.x, step.y), 1e-6);
     let whole = floor(log2(texels));
@@ -1167,9 +1183,15 @@ fn sample_map(map: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f
     var dx = ddx;
     var dy = ddy;
     if (((pc.native_lod >> map) & 1u) != 0u) {
-        let step = exp2(console_lod(map, ddx, ddy)) / map_size(map);
-        dx = vec2<f32>(step.x, 0.0);
-        dy = vec2<f32>(0.0, step.y);
+        if (anisotropy_of(bpr(select(0xA0u + map - 4u, 0x80u + map, map < 4u))) > 1.0) {
+            // (The sampler reads the game's number of places: it is given the console's pixel.)
+            dx = ddx * bitcast<f32>(pc.native_x);
+            dy = ddy * bitcast<f32>(pc.native_y);
+        } else {
+            let step = exp2(console_lod(map, ddx, ddy)) / map_size(map);
+            dx = vec2<f32>(step.x, 0.0);
+            dy = vec2<f32>(0.0, step.y);
+        }
     }
     var c: vec4<f32>;
 //#if PATHTRACE

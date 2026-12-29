@@ -154,10 +154,20 @@ pub mod sampler {
     }
     /// 0 no mipmaps, 1 nearest mip, 2 linear between mips.
     pub fn mip_mode(s: u32) -> u32 {
-        (s >> 5) & 3
+        ((s >> 5) & 3).min(2)
     }
     pub fn min_linear(s: u32) -> bool {
-        (s >> 7) & 1 != 0
+        (s >> 7) & 1 != 0 || anisotropy(s) > 1
+    }
+    /// How many places along a surface seen at a slant the game has a pixel read: 1, 2 or 4. More than one keeps the level
+    /// of detail of the short way across the pixel, where one takes the blurred one of the long way.
+    pub fn anisotropy(s: u32) -> u8 {
+        // (Only with everything linear, as the console has it: `pack` keeps it in the mode nobody uses.)
+        match (s >> 5) & 7 {
+            3 => 2,
+            7 => 4,
+            _ => 1,
+        }
     }
     /// LOD bias in 1/32 steps (signed 8 bits).
     pub fn lod_bias(s: u32) -> f32 {
@@ -179,7 +189,15 @@ pub mod sampler {
 
     pub fn pack(mode0: u32, mode1: u32) -> u32 {
         let wrap = mode0 & 0xF;
-        let filters = mode0 & 0xF0;
+        let magnified = mode0 & 0x10;
+        let minified = match (mode0 >> 5 & 7, mode0 >> 19 & 3) {
+            (6, 1) => 3,
+            (6, 2) => 7,
+            // (A mode the console does not have: as the nearest level.)
+            (mode @ (3 | 7), _) => mode - 2,
+            (mode, _) => mode,
+        };
+        let filters = magnified | minified << 5;
         let bias = (mode0 >> 9) & 0xFF;
         let min_lod = mode1 & 0xFF;
         let max_lod = (mode1 >> 8) & 0xFF;
