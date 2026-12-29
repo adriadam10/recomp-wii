@@ -128,18 +128,7 @@ fn component_size(format: u32) -> usize {
     }
 }
 
-/// Reads `out.len()` components of `format` from the start of `b`, scaled as the format asks.
 #[inline(always)]
-fn read_components(b: &[u8], format: u32, scale: f32, out: &mut [f32]) {
-    match format {
-        0 => out.iter_mut().zip(b).for_each(|(o, &x)| *o = x as f32 * scale),
-        1 => out.iter_mut().zip(b).for_each(|(o, &x)| *o = x as i8 as f32 * scale),
-        2 => out.iter_mut().zip(b.chunks_exact(2)).for_each(|(o, x)| *o = u16::from_be_bytes([x[0], x[1]]) as f32 * scale),
-        3 => out.iter_mut().zip(b.chunks_exact(2)).for_each(|(o, x)| *o = i16::from_be_bytes([x[0], x[1]]) as f32 * scale),
-        _ => out.iter_mut().zip(b.chunks_exact(4)).for_each(|(o, x)| *o = f32::from_be_bytes([x[0], x[1], x[2], x[3]])),
-    }
-}
-
 fn read_color(b: &[u8], format: u32) -> [u8; 4] {
     let x5 = |v: u16| ((v << 3) | (v >> 2)) as u8;
     let x6 = |v: u32| ((v << 2) | (v >> 4)) as u8;
@@ -260,120 +249,154 @@ impl Loader {
         Loader { position_matrix, texture_matrix, position, normal, normal_three_indices, colors, texcoords, default_matrix, size }
     }
 
-    /// Element bytes for an attribute: from the stream, or from its array in memory.
-    /// Returns the bytes and advances `at` past what the stream held.
+    /// Decodes `count` vertices from `data` (which holds exactly `count * size` bytes),
+    /// appending them to `out`, and notes in `footprint` what it read from arrays.
+    ///
+    /// One attribute at a time, for all the vertices: how it is stored is looked at once, not
+    /// again for each vertex.
+    pub fn decode(&self, data: &[u8], count: usize, cp_regs: &[u32; 256], mem: Mem, out: &mut Vec<u8>, footprint: &mut Footprint) {
+        const POSITION: usize = std::mem::offset_of!(Vertex, position);
+        const NORMAL: usize = std::mem::offset_of!(Vertex, normal);
+        const COLOR: usize = std::mem::offset_of!(Vertex, color);
+        const TEXCOORD: usize = std::mem::offset_of!(Vertex, texcoord);
+        const MATRIX: usize = std::mem::offset_of!(Vertex, matrix);
+
+        let mut template = Vertex { color: [[255; 4]; 2], ..Vertex::default() };
+        template.matrix[..9].copy_from_slice(&self.default_matrix);
+        let first = out.len();
+        out.reserve(count * VERTEX_SIZE);
+        for _ in 0..count {
+            out.extend_from_slice(template.as_bytes());
+        }
+        if count == 0 || self.size == 0 {
+            return;
+        }
+        let mut columns = Columns { data: &data[..count * self.size], size: self.size, at: 0, vertices: &mut out[first..], cp_regs, mem, footprint };
+
+        let own_matrix = std::iter::once(self.position_matrix).chain(self.texture_matrix);
+        for (i, _) in own_matrix.enumerate().filter(|(_, own)| *own) {
+            columns.direct(1, |b, v| v[MATRIX + i] = b[0] & 0x3F);
+        }
+        columns.numbers(&self.position, POSITION);
+        if self.normal_three_indices && self.normal.desc >= 2 {
+            // Three indices: the k-th picks vector k of its own array element.
+            for k in 0..3 {
+                columns.vector_of_three(&self.normal, k, NORMAL + 12 * k);
+            }
+        } else {
+            columns.numbers(&self.normal, NORMAL);
+        }
+        for (i, color) in self.colors.iter().enumerate() {
+            columns.color(color, COLOR + 4 * i);
+        }
+        for (i, texcoord) in self.texcoords.iter().enumerate() {
+            columns.numbers(texcoord, TEXCOORD + 8 * i);
+        }
+    }
+}
+
+/// The vertices of a draw being decoded, an attribute at a time: each call takes the next one of
+/// the stream and puts it in all of them.
+struct Columns<'a> {
+    data: &'a [u8],
+    /// Bytes per vertex in the stream, and where in them the next attribute is.
+    size: usize,
+    at: usize,
+    vertices: &'a mut [u8],
+    cp_regs: &'a [u32; 256],
+    mem: Mem,
+    footprint: &'a mut Footprint,
+}
+
+impl Columns<'_> {
+    /// Gives `put` the `len` bytes each vertex has in the stream.
     #[inline(always)]
-    fn fetch<'a>(
-        &self,
-        attr: &Attr,
-        element: usize,
-        data: &'a [u8],
-        at: &mut usize,
-        cp_regs: &[u32; 256],
-        mem: Mem,
-        scratch: &'a mut [u8; 64],
-        footprint: &mut Footprint,
-    ) -> &'a [u8] {
+    fn direct(&mut self, len: usize, put: impl Fn(&[u8], &mut [u8; VERTEX_SIZE])) {
+        let at = self.at;
+        for (from, v) in self.data.chunks_exact(self.size).zip(self.vertices.as_chunks_mut().0) {
+            put(&from[at..at + len], v);
+        }
+        self.at += len;
+    }
+
+    /// Gives `put` the `len` bytes of the element of `attr` each vertex has, from the stream or from
+    /// the attribute's array in memory, where what is not RAM reads as zeros.
+    #[inline(always)]
+    fn each(&mut self, attr: &Attr, len: usize, put: impl Fn(&[u8], &mut [u8; VERTEX_SIZE])) {
         match attr.desc {
-            1 => {
-                let bytes = &data[*at..*at + element];
-                *at += element;
-                bytes
-            }
-            2 | 3 => {
-                let index = if attr.desc == 2 {
-                    data[*at] as u32
-                } else {
-                    u16::from_be_bytes([data[*at], data[*at + 1]]) as u32
-                };
-                *at += if attr.desc == 2 { 1 } else { 2 };
-                let base = cp_regs[cp::ARRAY_BASE + attr.array] & 0x3FFF_FFFF;
-                let stride = cp_regs[cp::ARRAY_STRIDE + attr.array] & 0xFF;
-                let addr = base.wrapping_add(index * stride);
-                footprint.note(attr.array, addr, element as u32);
-                match mem.bytes(addr, element as u32) {
-                    Some(b) => b,
-                    None => {
-                        footprint.outside = true;
-                        scratch[..element].fill(0);
-                        &scratch[..element]
-                    }
-                }
-            }
-            _ => &[],
+            0 => {}
+            1 => self.direct(len, put),
+            2 => self.indexed::<1>(attr, len, |b| u32::from(b[0]), put),
+            _ => self.indexed::<2>(attr, len, |b| u32::from(u16::from_be_bytes(*b)), put),
         }
     }
 
-    /// Decodes `count` vertices from `data` (which holds exactly `count * size` bytes),
-    /// appending them to `out`, and notes in `footprint` what it read from arrays.
-    pub fn decode(&self, data: &[u8], count: usize, cp_regs: &[u32; 256], mem: Mem, out: &mut Vec<u8>, footprint: &mut Footprint) {
-        out.reserve(count * VERTEX_SIZE);
-        let mut scratch = [0u8; 64];
-        let mut template = Vertex { color: [[255; 4]; 2], ..Vertex::default() };
-        template.matrix[..9].copy_from_slice(&self.default_matrix);
-        for n in 0..count {
-            let data = &data[n * self.size..(n + 1) * self.size];
-            let mut at = 0;
-            let mut v = template;
-            if self.position_matrix {
-                v.matrix[0] = data[at] & 0x3F;
-                at += 1;
+    #[inline(always)]
+    fn indexed<const N: usize>(&mut self, attr: &Attr, len: usize, index: impl Fn(&[u8; N]) -> u32, put: impl Fn(&[u8], &mut [u8; VERTEX_SIZE])) {
+        let at = self.at;
+        self.at += N;
+        let index = |from: &[u8]| index(from[at..].first_chunk().unwrap());
+        let base = self.cp_regs[cp::ARRAY_BASE + attr.array] & 0x3FFF_FFFF;
+        let stride = self.cp_regs[cp::ARRAY_STRIDE + attr.array] & 0xFF;
+        let (lowest, highest) = self.data.chunks_exact(self.size).map(index).fold((u32::MAX, 0), |(low, high), i| (low.min(i), high.max(i)));
+        let (from, last) = (base + lowest * stride, base + highest * stride);
+        self.footprint.note(attr.array, from, len as u32);
+        self.footprint.note(attr.array, last, len as u32);
+        let vertices = self.data.chunks_exact(self.size).map(index).zip(self.vertices.as_chunks_mut().0);
+        if let Some(array) = self.mem.bytes(from, last - from + len as u32) {
+            for (i, v) in vertices {
+                put(&array[((i - lowest) * stride) as usize..][..len], v);
             }
-            for i in 0..8 {
-                if self.texture_matrix[i] {
-                    v.matrix[1 + i] = data[at] & 0x3F;
-                    at += 1;
-                }
-            }
-
-            let p = &self.position;
-            let size = p.element_size(false);
-            let b = self.fetch(p, size, data, &mut at, cp_regs, mem, &mut scratch, footprint);
-            if !b.is_empty() {
-                read_components(b, p.format, p.scale, &mut v.position[..p.count as usize]);
-            }
-
-            let nrm = &self.normal;
-            if nrm.desc != 0 {
-                let cs = component_size(nrm.format);
-                let mut vectors = [[0f32; 3]; 3];
-                if self.normal_three_indices && nrm.desc >= 2 {
-                    // Three indices: the k-th picks vector k of its own array element.
-                    for (k, vector) in vectors.iter_mut().enumerate() {
-                        let b = self.fetch(nrm, 9 * cs, data, &mut at, cp_regs, mem, &mut scratch, footprint);
-                        read_components(&b[3 * k * cs..], nrm.format, nrm.scale, vector);
-                    }
-                } else {
-                    let b = self.fetch(nrm, nrm.element_size(false), data, &mut at, cp_regs, mem, &mut scratch, footprint);
-                    for (k, vector) in vectors.iter_mut().enumerate().take(nrm.count as usize / 3) {
-                        read_components(&b[3 * k * cs..], nrm.format, nrm.scale, vector);
-                    }
-                }
-                v.normal = vectors[0];
-                v.binormal = vectors[1];
-                v.tangent = vectors[2];
-            }
-
-            for (i, col) in self.colors.iter().enumerate() {
-                if col.desc != 0 {
-                    let b = self.fetch(col, col.element_size(true), data, &mut at, cp_regs, mem, &mut scratch, footprint);
-                    v.color[i] = read_color(b, col.format);
-                }
-            }
-
-            for (i, t) in self.texcoords.iter().enumerate() {
-                if t.desc != 0 {
-                    let b = self.fetch(t, t.element_size(false), data, &mut at, cp_regs, mem, &mut scratch, footprint);
-                    read_components(b, t.format, t.scale, &mut v.texcoord[i][..t.count as usize]);
-                }
-            }
-            let len = out.len();
-            // SAFETY: room for one more vertex was reserved above, and the copy fills it.
-            unsafe {
-                std::ptr::copy_nonoverlapping(v.as_bytes().as_ptr(), out.as_mut_ptr().add(len), VERTEX_SIZE);
-                out.set_len(len + VERTEX_SIZE);
-            }
+            return;
         }
+        for (i, v) in vertices {
+            let element = self.mem.bytes(base + i * stride, len as u32);
+            self.footprint.outside |= element.is_none();
+            put(element.unwrap_or(&[0; 64][..len]), v);
+        }
+    }
+
+    /// The numbers of `attr`, to `to` in each vertex.
+    fn numbers(&mut self, attr: &Attr, to: usize) {
+        match attr.count {
+            1 => self.numbers_of::<1>(attr, attr.element_size(false), 0, to),
+            2 => self.numbers_of::<2>(attr, attr.element_size(false), 0, to),
+            3 => self.numbers_of::<3>(attr, attr.element_size(false), 0, to),
+            _ => self.numbers_of::<9>(attr, attr.element_size(false), 0, to),
+        }
+    }
+
+    /// Vector `k` of the three an element of `attr` has, to `to` in each vertex.
+    fn vector_of_three(&mut self, attr: &Attr, k: usize, to: usize) {
+        self.numbers_of::<3>(attr, 9 * component_size(attr.format), 3 * k * component_size(attr.format), to);
+    }
+
+    /// `N` numbers, `skip` bytes into elements of `len`.
+    #[inline(always)]
+    fn numbers_of<const N: usize>(&mut self, attr: &Attr, len: usize, skip: usize, to: usize) {
+        let scale = attr.scale;
+        match attr.format {
+            0 => self.each(attr, len, |b, v| put_numbers::<1, N>(&b[skip..], &mut v[to..], |x| f32::from(x[0]) * scale)),
+            1 => self.each(attr, len, |b, v| put_numbers::<1, N>(&b[skip..], &mut v[to..], |x| f32::from(x[0].cast_signed()) * scale)),
+            2 => self.each(attr, len, |b, v| put_numbers::<2, N>(&b[skip..], &mut v[to..], |x| f32::from(u16::from_be_bytes(x)) * scale)),
+            3 => self.each(attr, len, |b, v| put_numbers::<2, N>(&b[skip..], &mut v[to..], |x| f32::from(i16::from_be_bytes(x)) * scale)),
+            _ => self.each(attr, len, |b, v| put_numbers::<4, N>(&b[skip..], &mut v[to..], f32::from_be_bytes)),
+        }
+    }
+
+    /// The colour of `attr`, to `to` in each vertex.
+    fn color(&mut self, attr: &Attr, to: usize) {
+        let format = attr.format;
+        self.each(attr, attr.element_size(true), |b, v| v[to..to + 4].copy_from_slice(&read_color(b, format)));
+    }
+}
+
+/// `N` numbers of `SIZE` bytes each from the start of `from`, as floats at the start of `to`.
+#[inline(always)]
+fn put_numbers<const SIZE: usize, const N: usize>(from: &[u8], to: &mut [u8], number: impl Fn([u8; SIZE]) -> f32) {
+    let (from, to) = (&from.as_chunks::<SIZE>().0[..N], &mut to.as_chunks_mut::<4>().0[..N]);
+    for (from, to) in from.iter().zip(to) {
+        *to = number(*from).to_ne_bytes();
     }
 }
 
@@ -561,17 +584,75 @@ mod tests {
 
     #[test]
     fn components_are_read_in_every_format() {
-        let mut out = [0.0f32; 2];
-        read_components(&[200, 56], 0, 0.5, &mut out);
-        assert_eq!(out, [100.0, 28.0]);
-        read_components(&[200, 56], 1, 0.5, &mut out);
-        assert_eq!(out, [-28.0, 28.0]);
-        read_components(&[0x01, 0x00, 0xFF, 0xFE], 2, 0.25, &mut out);
-        assert_eq!(out, [64.0, 16383.5]);
-        read_components(&[0x01, 0x00, 0xFF, 0xFE], 3, 0.25, &mut out);
-        assert_eq!(out, [64.0, -0.5]);
-        read_components(&[0x3F, 0x80, 0, 0, 0xC0, 0, 0, 0], 4, 1.0, &mut out);
-        assert_eq!(out, [1.0, -2.0]);
+        fn read<const SIZE: usize>(from: &[u8], number: impl Fn([u8; SIZE]) -> f32) -> [f32; 2] {
+            let mut to = [0; 8];
+            put_numbers::<SIZE, 2>(from, &mut to, number);
+            std::array::from_fn(|i| f32::from_ne_bytes(to[4 * i..][..4].try_into().unwrap()))
+        }
+        assert_eq!(read(&[0x3F, 0x80, 0, 0, 0xC0, 0, 0, 0], f32::from_be_bytes), [1.0, -2.0]);
+        // The scaled ones, as a draw has them: two texture coordinates of each format, with one or two bits of fraction.
+        let mut cp = [0u32; 256];
+        for (format, shift, data, expected) in [
+            (0, 1, &[200u8, 56][..], [100.0, 28.0]),
+            (1, 1, &[200, 56], [-28.0, 28.0]),
+            (2, 2, &[0x01, 0x00, 0xFF, 0xFE], [64.0, 16383.5]),
+            (3, 2, &[0x01, 0x00, 0xFF, 0xFE], [64.0, -0.5]),
+            (4, 2, &[0x3F, 0x80, 0, 0, 0xC0, 0, 0, 0], [1.0, -2.0]),
+        ] {
+            cp[cp::VCD_HIGH] = 1;
+            cp[cp::VAT_A] = 1 << 21 | format << 22 | shift << 25 | 1 << 30;
+            let mut out = Vec::new();
+            Loader::new(&cp, 0).decode(data, 1, &cp, Mem::new(), &mut out, &mut Footprint::default());
+            assert_eq!(vertices(&out)[0].texcoord[0], expected, "format {format}");
+        }
+    }
+
+    #[test]
+    fn a_normal_with_three_indices_takes_a_vector_of_each() {
+        let mem = Mem::new();
+        let mut cp = [0u32; 256];
+        // A normal, a binormal and a tangent of signed bytes, by three 8-bit indices, and a direct byte pair after them.
+        cp[cp::VCD_LOW] = 2 << 11;
+        cp[cp::VCD_HIGH] = 1;
+        cp[cp::VAT_A] = 1 << 9 | 1 << 10 | 1 << 21 | 1 << 30 | 1 << 31;
+        cp[cp::ARRAY_BASE + 1] = 0x3000;
+        cp[cp::ARRAY_STRIDE + 1] = 9;
+        mem.write_bytes(0x8000_3000, &std::array::from_fn::<u8, 27, _>(|i| i as u8));
+        let loader = Loader::new(&cp, 0);
+        assert_eq!(loader.size, 5);
+        let (mut out, mut footprint) = (Vec::new(), Footprint::default());
+        loader.decode(&[2, 0, 1, 3, 4, 0, 0, 0, 5, 6], 2, &cp, mem, &mut out, &mut footprint);
+        let vs = vertices(&out);
+        let of = |from: u8| [from, from + 1, from + 2].map(|x| f32::from(x) / 64.0);
+        assert_eq!((vs[0].normal, vs[0].binormal, vs[0].tangent), (of(18), of(3), of(15)));
+        assert_eq!((vs[1].normal, vs[1].binormal, vs[1].tangent), (of(0), of(3), of(6)));
+        assert_eq!((vs[0].texcoord[0], vs[1].texcoord[0]), ([3.0, 4.0], [5.0, 6.0]));
+        assert_eq!(footprint.used().collect::<Vec<_>>(), [(1, 0x3000, 0x3000 + 27)]);
+        assert!(!footprint.outside);
+    }
+
+    #[test]
+    fn what_is_indexed_outside_memory_reads_as_zeros_and_the_rest_as_it_is() {
+        let mem = Mem::new();
+        let mut cp = [0u32; 256];
+        cp[cp::VCD_LOW] = 3 << 9 | 2 << 13; // 16-bit position index, 8-bit colour index
+        cp[cp::VAT_A] = 1 | 4 << 1 | 5 << 14;
+        // Two positions fit before the end of memory.
+        let end = wii_runtime::mem::MEM1_SIZE;
+        cp[cp::ARRAY_BASE] = end - 24;
+        cp[cp::ARRAY_STRIDE] = 12;
+        cp[cp::ARRAY_BASE + 2] = 0x4000;
+        cp[cp::ARRAY_STRIDE + 2] = 4;
+        for (i, f) in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0].into_iter().enumerate() {
+            mem.w32(0x8000_0000 + end - 24 + 4 * i as u32, f.to_bits());
+        }
+        mem.write_bytes(0x8000_4000, &[1, 2, 3, 4]);
+        let (mut out, mut footprint) = (Vec::new(), Footprint::default());
+        Loader::new(&cp, 0).decode(&[0, 2, 0, 0, 1, 0], 2, &cp, mem, &mut out, &mut footprint);
+        let vs = vertices(&out);
+        assert_eq!((vs[0].position, vs[1].position), ([0.0; 3], [4.0, 5.0, 6.0]));
+        assert_eq!((vs[0].color, vs[1].color[0]), ([[1, 2, 3, 4], [255; 4]], [1, 2, 3, 4]));
+        assert!(footprint.outside);
     }
 
     #[test]

@@ -434,8 +434,9 @@ struct Entry {
     /// it was last painted in or looked up in.
     repainted: bool,
     generation: Option<u64>,
-    /// Frame the contents were last checked in.
+    /// Frame the contents were last checked in, and how many times in a row they were the same.
     checked: u64,
+    steady: u32,
     /// Frame the texture was last bound in.
     used: u64,
 }
@@ -507,6 +508,8 @@ pub struct TextureCache {
     /// of the frame already use is never let go under them: the renderer lets a frame's
     /// evictions go before it draws any of the frame.
     seen: Option<(u64, Option<u64>)>,
+    /// Bytes looked at again, once a frame each, for a change; for the timing's report.
+    pub checked_bytes: u64,
 }
 
 /// Decodes every level of a texture, back to back, and finds which channels are painted.
@@ -738,6 +741,8 @@ impl TextureCache {
             let changed = stale
                 || e.checked != frame && {
                     e.checked = frame;
+                    e.steady += 1;
+                    self.checked_bytes += data.len() as u64;
                     hash_bytes(data, hash_bytes(palette, 0)) != e.hash
                 };
             if !changed {
@@ -802,8 +807,42 @@ impl TextureCache {
         let mut ids = [None; 3];
         ids[variant] = Some(id);
         uploads.push(TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd, content });
-        self.entries.insert(key, Entry { hash, ids, hd: hd_copy, content, repainted, generation, checked: frame, used: frame });
+        self.entries.insert(key, Entry { hash, ids, hd: hd_copy, content, repainted, generation, checked: frame, steady: 0, used: frame });
         id
+    }
+
+    /// Whether the texture `key`, of `size` bytes, is one to look at apart from the draw that is
+    /// about to bind it: the hash its bytes should have, if it is due a look this frame, is large
+    /// enough to be worth it and has been the same for a while. It counts as looked at from then on.
+    pub fn put_off(&mut self, key: &TextureKey, size: usize, frame: u64) -> Option<u64> {
+        const WORTH_IT: usize = 4 << 10;
+        const STEADY: u32 = 30;
+        if size < WORTH_IT {
+            return None;
+        }
+        let e = self.entries.get_mut(key).filter(|e| e.checked != frame && e.steady >= STEADY)?;
+        e.checked = frame;
+        self.checked_bytes += size as u64;
+        Some(e.hash)
+    }
+
+    /// The texture `key`, put off this frame, had changed after all: makes it again from what it
+    /// holds now, and gives each id the draws may have it by with the one to take its place.
+    pub fn make_again(
+        &mut self,
+        key: TextureKey,
+        data: &[u8],
+        palette: &[u8],
+        frame: u64,
+        uploads: &mut Vec<TextureUpload>,
+        evictions: &mut Vec<u64>,
+    ) -> Vec<(u64, u64)> {
+        let Some(e) = self.entries.get_mut(&key) else { return Vec::new() };
+        // (Looked at once more as it is made: it may have been halfway through being written.)
+        (e.checked, e.steady) = (0, 0);
+        let ids = e.ids;
+        let made = ids.into_iter().zip([Copies::None, Copies::All, Copies::Players]);
+        made.filter_map(|(id, copies)| Some((id?, self.resolve(key, data, palette, copies, frame, uploads, evictions)))).collect()
     }
 
     /// Forgets textures not used for a while, listing their ids in `evictions`.

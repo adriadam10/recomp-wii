@@ -609,12 +609,14 @@ impl Hardware for Machine {
     fn write(&self, addr: u32, size: u32, value: u32) {
         let phys = canonical(addr);
         log_at!(3, "[bus] write{} {phys:08x} = {value:#x}", size * 8);
+        // The whole 32-byte pipe block gathers writes, whatever the offset: a paired store
+        // lands its second value four bytes in. (First, as nearly every write is one of these.)
+        if phys & !0x1F == 0x0C00_8000 {
+            return self.pipe_write(size, value);
+        }
         match phys {
             // Frame buffer pokes: the picture is drawn on the host GPU only.
             0x0800_0000..=0x08FF_FFFF => {}
-            // The whole 32-byte pipe block gathers writes, whatever the offset: a paired store
-            // lands its second value four bytes in.
-            0x0C00_8000..=0x0C00_801F => self.pipe_write(size, value),
             0x0C00_0000..=0x0C00_007F => self.bus.graphics.lock().unwrap().cp.write(phys & 0x7F, size, value),
             0x0C00_1000..=0x0C00_10FF => {
                 let mut graphics = self.bus.graphics.lock().unwrap();

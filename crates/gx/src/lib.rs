@@ -11,6 +11,7 @@ pub mod card;
 pub mod frame;
 pub mod geometry;
 pub mod hash;
+mod look;
 pub mod peek;
 pub mod record;
 pub mod stream;

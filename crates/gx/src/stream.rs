@@ -15,6 +15,7 @@ use crate::frame::{
 };
 use crate::geometry::{GeometryCache, Kept, layout_words};
 use crate::hash::FastMap;
+use crate::look::{Look, Looks};
 use crate::peek;
 use crate::record::{Read, Recorder, Recording};
 use crate::texture::{self, Copies, TextureCache, TextureKey};
@@ -189,8 +190,10 @@ pub struct CommandStream {
     history_next: usize,
     /// The last bytes written to the pipe, for the same report.
     tail: Box<[u8; TAIL]>,
-    /// Bytes written to the pipe so far (the tail holds the last `TAIL` of them).
+    /// Bytes of the pipe put in the tail so far (it holds the last `TAIL` of them).
     tail_total: usize,
+    /// How many bytes at the start of `pending` are in the tail already.
+    tail_pending: usize,
     bp_mask: u32,
     tev_colors: [[i32; 4]; 4],
     tev_konst: [[i32; 4]; 4],
@@ -206,6 +209,9 @@ pub struct CommandStream {
     /// Display copies so far: the pictures shown (see [`Frame::picture`]).
     shown: u64,
     textures: TextureCache,
+    looks: Looks,
+    /// How many textures were looked at apart and had changed.
+    made_again: u64,
     /// Framebuffer copies to textures, by destination address.
     copies: FastMap<u32, CopiedTexture>,
     next_copy: u64,
@@ -239,8 +245,6 @@ pub struct CommandStream {
     /// Runs of draws kept on the GPU between frames, if they may be.
     geometry: GeometryCache,
     geometry_on: bool,
-    /// Vertices and indices of the run being decoded, kept for the next one's.
-    decoded: (Vec<u8>, Vec<u32>),
     /// Development aid: time spent in [`CommandStream::write`] since the last report.
     timing: Option<std::time::Duration>,
     /// Development aid (`WII_GX_CENSUS=1`): the less common things seen so far, each printed
@@ -343,6 +347,7 @@ impl CommandStream {
             history_next: 0,
             tail: Box::new([0; TAIL]),
             tail_total: 0,
+            tail_pending: 0,
             bp_mask: 0xFF_FFFF,
             tev_colors: [[0; 4]; 4],
             tev_konst: [[0; 4]; 4],
@@ -353,6 +358,8 @@ impl CommandStream {
             frame_number: 0,
             shown: 0,
             textures: TextureCache::default(),
+            looks: Looks::default(),
+            made_again: 0,
             copies: FastMap::default(),
             next_copy: 0,
             copies_to_ram: match std::env::var("WII_COPIES").as_deref() {
@@ -375,7 +382,6 @@ impl CommandStream {
             bound: None,
             geometry: GeometryCache::new(std::env::var_os("WII_CHECK_GEOMETRY").is_some_and(|v| v != "0")),
             geometry_on: std::env::var_os("WII_NO_GEOMETRY_CACHE").is_none(),
-            decoded: Default::default(),
             timing: std::env::var_os("WII_GX_TIMING").map(|_| std::time::Duration::ZERO),
             census: std::env::var_os("WII_GX_CENSUS").is_some_and(|v| v != "0").then(Default::default),
             recorder: Recorder::from_environment(),
@@ -700,7 +706,14 @@ impl CommandStream {
     }
 
     /// Appends bytes written to the pipe and processes every complete command.
+    #[inline]
     pub fn write(&mut self, bytes: &[u8], mem: Mem, markers: &mut Vec<Marker>) {
+        // The game writes a command one to four bytes at a time. Until the command is whole
+        // there is nothing to do but keep them.
+        if self.pending.len() + bytes.len() < self.need && !self.desynced {
+            self.pending.extend_from_slice(bytes);
+            return;
+        }
         let started = self.timing.map(|_| std::time::Instant::now());
         self.write_bytes(bytes, mem, markers);
         if let (Some(total), Some(started)) = (&mut self.timing, started) {
@@ -712,32 +725,37 @@ impl CommandStream {
         if self.desynced {
             return;
         }
+        if self.pending.is_empty() {
+            // Whole commands go straight from what was written.
+            self.keep_tail(bytes);
+            let (used, need) = self.run(bytes, mem, markers, true);
+            if !self.desynced {
+                self.pending.extend_from_slice(&bytes[used..]);
+                self.tail_pending = self.pending.len();
+                self.need = need;
+            }
+            return;
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut data = std::mem::take(&mut self.pending);
+        self.keep_tail(&data[self.tail_pending..]);
+        let (used, need) = self.run(&data, mem, markers, true);
+        if !self.desynced {
+            data.drain(..used);
+            self.tail_pending = data.len();
+            self.pending = data;
+            self.need = need;
+        }
+    }
+
+    /// Puts bytes of the pipe in the tail, for the report of a lost stream.
+    fn keep_tail(&mut self, bytes: &[u8]) {
         let kept = &bytes[bytes.len().saturating_sub(TAIL)..];
         let at = (self.tail_total + bytes.len() - kept.len()) % TAIL;
         let first = kept.len().min(TAIL - at);
         self.tail[at..at + first].copy_from_slice(&kept[..first]);
         self.tail[..kept.len() - first].copy_from_slice(&kept[first..]);
         self.tail_total += bytes.len();
-        if self.pending.is_empty() && self.need <= bytes.len() {
-            // Whole commands go straight from what was written.
-            let (used, need) = self.run(bytes, mem, markers, true);
-            if !self.desynced {
-                self.pending.extend_from_slice(&bytes[used..]);
-                self.need = need;
-            }
-            return;
-        }
-        self.pending.extend_from_slice(bytes);
-        if self.pending.len() < self.need {
-            return;
-        }
-        let mut data = std::mem::take(&mut self.pending);
-        let (used, need) = self.run(&data, mem, markers, true);
-        if !self.desynced {
-            data.drain(..used);
-            self.pending = data;
-            self.need = need;
-        }
     }
 
     /// Length of the command at the start of `rest`, or of its header if the header is not all
@@ -1114,8 +1132,29 @@ impl CommandStream {
             (&[][..], 0)
         };
         let key = TextureKey { address, width, height, format: fmt, levels, mipmapped: (mode0 >> 5) & 3 != 0, tlut: tlut_key };
+        if let Some(hash) = self.textures.put_off(&key, data.len(), self.frame_number + 1) {
+            self.looks.add(Look { key, data, palette: palette.to_vec(), hash });
+        }
         let id = self.textures.resolve(key, data, palette, copies, self.frame_number + 1, &mut self.frame.uploads, &mut self.frame.evictions);
         binding(id)
+    }
+
+    /// Waits for the textures put off this frame to have been looked at, and has the draws made so
+    /// far take those that had changed as they are now.
+    fn settle_looks(&mut self) {
+        for look in self.looks.changed() {
+            self.made_again += 1;
+            let Frame { uploads, evictions, commands, .. } = &mut self.frame;
+            let again = self.textures.make_again(look.key, look.data, &look.palette, self.frame_number + 1, uploads, evictions);
+            for command in commands {
+                let Command::Draw(draw) = command else { continue };
+                for texture in &mut draw.textures {
+                    if let Some((_, id)) = again.iter().find(|(old, _)| *old == texture.id) {
+                        texture.id = *id;
+                    }
+                }
+            }
+        }
     }
 
     /// The framebuffer copy at `address`, if the game reads it back in the format it was made
@@ -1321,12 +1360,19 @@ impl CommandStream {
         let used = self.used_texture_maps();
         // HD copies only stand in for colours: indirect offsets and depth values stay exact.
         let exact = if depth_from_texture { 0xFF } else { self.indirect_texture_maps() };
-        for (map, binding) in textures.iter_mut().enumerate() {
-            if used & (1 << map) != 0 {
-                *binding = self.bind_texture(map, mem, exact & (1 << map) == 0);
+        // The frame may end while they are bound: they are the new frame's, and the first ones,
+        // bound in the old one, may have been made again as it ended.
+        for _ in 0..2 {
+            let made_again = self.made_again;
+            for (map, binding) in textures.iter_mut().enumerate() {
+                if used & (1 << map) != 0 {
+                    *binding = self.bind_texture(map, mem, exact & (1 << map) == 0);
+                }
+            }
+            if self.made_again == made_again {
+                break;
             }
         }
-        // (The frame may have ended while they were bound: they are the new frame's.)
         self.bound = Some((self.frame_number + 1, depth_from_texture, textures, used));
         (textures, used)
     }
@@ -1500,11 +1546,14 @@ impl CommandStream {
             }
             self.emit_draw(mem, kept.topology, 0, kept.index_count, kept.id, 0, kept.within_one);
         } else {
-            // Decoded into vertices of its own: kept as they are, or put into the frame's when not.
-            let (mut vertices, mut indices) = std::mem::take(&mut self.decoded);
+            // Decoded where the frame has its vertices, and taken out again if it is kept.
+            let (vertices, indices) = (&mut self.frame.vertices, &mut self.frame.indices);
+            let (at_vertex, first_index) = (vertices.len(), indices.len());
+            let first_vertex = at_vertex / VERTEX_SIZE;
             let mut footprint = Footprint::default();
-            Self::decode_run(&self.loaders, &self.cp, rest, &run, mem, &mut vertices, &mut indices, &mut footprint);
-            let index_count = indices.len() as u32;
+            Self::decode_run(&self.loaders, &self.cp, rest, &run, mem, vertices, indices, &mut footprint);
+            let index_count = (indices.len() - first_index) as u32;
+            let own_indices = || indices[first_index..].iter().map(|i| i - first_vertex as u32).collect::<Vec<u32>>();
             let template = Kept {
                 id: 0,
                 topology: run.topology,
@@ -1514,25 +1563,22 @@ impl CommandStream {
                 vertices: run.vertices,
                 within_one: 0,
             };
-            let bytes = vertices.len() + 4 * index_count as usize;
+            let bytes = vertices.len() - at_vertex + 4 * index_count as usize;
             // (A kept run may be a cut-out the next time it is drawn.)
-            let within_one = || coordinates_within_one(&vertices);
-            let reference = || (vertices.clone(), indices.clone());
+            let within_one = || coordinates_within_one(&vertices[at_vertex..]);
+            let reference = || (vertices[at_vertex..].to_vec(), own_indices());
             let kept = self.geometry.keep(mem, address, run.len as u32, &layout, &footprint, template, bytes, within_one, reference);
             match kept {
                 Some(kept) => {
-                    self.frame.geometry_uploads.push(GeometryUpload { id: kept.id, vertices, indices });
+                    let own = GeometryUpload { id: kept.id, vertices: vertices[at_vertex..].to_vec(), indices: own_indices() };
+                    vertices.truncate(at_vertex);
+                    indices.truncate(first_index);
+                    self.frame.geometry_uploads.push(own);
                     self.emit_draw(mem, kept.topology, 0, kept.index_count, kept.id, 0, kept.within_one);
                 }
                 None => {
-                    let within_one = if self.draws_cut_out() { coordinates_within_one(&vertices) } else { 0 };
-                    let (first_vertex, first_index) = (self.frame.vertices.len() / VERTEX_SIZE, self.frame.indices.len());
-                    self.frame.vertices.extend_from_slice(&vertices);
-                    self.frame.indices.extend(indices.iter().map(|i| i + first_vertex as u32));
+                    let within_one = if self.draws_cut_out() { coordinates_within_one(&self.frame.vertices[at_vertex..]) } else { 0 };
                     self.emit_draw(mem, run.topology, first_index as u32, index_count, 0, first_vertex, within_one);
-                    vertices.clear();
-                    indices.clear();
-                    self.decoded = (vertices, indices);
                 }
             }
         }
@@ -1788,6 +1834,7 @@ impl CommandStream {
         if self.sink.is_none() {
             return;
         }
+        self.settle_looks();
         self.frame_number += 1;
         self.shown += u64::from(shown);
         if self.frame_number % 60 == 0 {
@@ -1829,10 +1876,11 @@ impl CommandStream {
             if let Some(total) = self.timing.as_mut() {
                 let stats = self.geometry.stats;
                 eprintln!(
-                    "[gx-timing] frames {}-{}: {:.3} ms a frame in the command stream; {} runs kept, {stats:?}",
+                    "[gx-timing] frames {}-{}: {:.3} ms a frame in the command stream, {} KB of textures looked at; {} runs kept, {stats:?}",
                     self.frame_number - 299,
                     self.frame_number,
                     total.as_secs_f64() * 1000.0 / 300.0,
+                    std::mem::take(&mut self.textures.checked_bytes) / 300 / 1024,
                     self.geometry.len(),
                 );
                 *total = std::time::Duration::ZERO;
@@ -1898,6 +1946,33 @@ mod tests {
         assert_eq!(markers, vec![Marker::Token { value: 0x1234, interrupt: false }, Marker::DrawDone]);
         assert_eq!((gx.stats.primitives, gx.stats.vertices, gx.stats.frames), (1, 3, 1));
         assert!(gx.pending.is_empty());
+    }
+
+    #[test]
+    fn the_tail_is_the_same_however_the_stream_is_split() {
+        let mem = Mem::new();
+        let mut stream = triangle();
+        for value in 0..200 {
+            stream.extend(load_bp(0x47, value));
+        }
+        // A byte that is no command: the stream is lost there, and the report shows the tail.
+        stream.push(0xFF);
+        let tail = |sizes: &[usize]| {
+            let mut gx = CommandStream::new();
+            let (mut rest, mut sizes) = (&stream[..], sizes.iter().cycle());
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at((*sizes.next().unwrap()).min(rest.len()));
+                gx.write(now, mem, &mut Vec::new());
+                rest = later;
+            }
+            assert!(gx.desynced);
+            assert_eq!(gx.tail_total, stream.len());
+            gx.tail
+        };
+        let whole = tail(&[stream.len()]);
+        assert_eq!(tail(&[1]), whole);
+        assert_eq!(tail(&[1, 4]), whole);
+        assert_eq!(tail(&[3, 2, 4, 1]), whole);
     }
 
     #[test]
@@ -2045,6 +2120,31 @@ mod tests {
         assert!(frames[2].evictions.is_empty());
         assert_eq!(gx.frame.evictions, vec![c.id]);
         assert_eq!(frames.len(), 3);
+    }
+
+    #[test]
+    fn a_steady_texture_that_changes_is_drawn_changed_in_the_same_frame() {
+        let mem = Mem::new();
+        let mut gx = CommandStream::new();
+        let frames = collect(&mut gx);
+        // Two of RGBA8, one large enough to be looked at apart on its own and one that goes with the last ones.
+        let draws = [textured_triangle(0x8000, 6, 1024, 512), textured_triangle(0x30_0000, 6, 64, 64), show()].concat();
+        for n in 0..40u8 {
+            let written = if n == 36 { 7 } else { 0 };
+            if written != 0 {
+                mem.w8(0x8000_8000 + (1 << 20), written);
+                mem.w8(0x8030_0000 + 5000, written);
+            }
+            gx.write(&draws, mem, &mut Vec::new());
+        }
+        let frames = frames.lock().unwrap();
+        for map in 0..2 {
+            let ids: Vec<u64> = frames.iter().map(|f| bound(f, map)).collect();
+            assert!(ids[..36].iter().all(|id| *id == ids[0]) && ids[36..].iter().all(|id| *id == ids[36]) && ids[0] != ids[36], "{ids:?}");
+            let made: Vec<u64> = frames[36].uploads.iter().map(|u| u.id).collect();
+            assert!(made.contains(&ids[36]) && frames[36].evictions.contains(&ids[0]));
+        }
+        assert!(frames.iter().enumerate().all(|(n, f)| f.uploads.len() == if n == 0 || n == 36 { 2 } else { 0 }));
     }
 
     #[test]
