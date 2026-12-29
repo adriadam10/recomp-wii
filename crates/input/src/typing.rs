@@ -4,10 +4,10 @@
 //! of them (its layout, accents and all) comes as text ([`text`]), and Backspace, Return and Escape as themselves. The
 //! game's side takes it all in order ([`take`]). The mouse, as the remote's pointer, works on as ever.
 
+use wii_runtime::clock;
 use wii_settings::Key;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typed {
@@ -20,14 +20,14 @@ pub enum Typed {
     Leave,
 }
 
-/// The on-screen keyboard counts as gone this long after the game last said it was up: it says so each frame, and
-/// a screen that is dropped whole says nothing.
-const GONE_AFTER: Duration = Duration::from_secs(1);
+/// The on-screen keyboard counts as gone this long, in nanoseconds, after the game last said it was up: it says so each
+/// frame, and a screen that is dropped whole says nothing. By the game's clock: a test run keeps the game still between two orders.
+const GONE_AFTER: u64 = 1_000_000_000;
 /// Letters kept for the game at most, should it take none.
 const MOST_WAITING: usize = 64;
 
 struct State {
-    seen: Option<Instant>,
+    seen: Option<u64>,
     waiting: VecDeque<Typed>,
 }
 
@@ -38,11 +38,11 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 impl State {
-    fn open(&self, now: Instant) -> bool {
-        self.seen.is_some_and(|seen| now.saturating_duration_since(seen) < GONE_AFTER)
+    fn open(&self, now: u64) -> bool {
+        self.seen.is_some_and(|seen| now.saturating_sub(seen) < GONE_AFTER)
     }
 
-    fn keep_open(&mut self, now: Instant) -> bool {
+    fn keep_open(&mut self, now: u64) -> bool {
         let opened = !self.open(now);
         if opened {
             self.waiting.clear();
@@ -73,7 +73,7 @@ impl State {
 
 /// The game's on-screen keyboard is up, this frame. Whether it was not until now.
 pub fn keep_open() -> bool {
-    let opened = state().keep_open(Instant::now());
+    let opened = state().keep_open(clock::now());
     if opened {
         // The key that opened it is no button any more.
         crate::release_keys();
@@ -88,7 +88,7 @@ pub fn close() {
 
 /// Whether what is typed goes to the game's on-screen keyboard: it is up, and the program's own menu is not over it.
 pub fn active() -> bool {
-    state().open(Instant::now()) && !crate::is_menu_open()
+    state().open(clock::now()) && !crate::is_menu_open()
 }
 
 /// A key went down (or repeats) or up: whether it was typing, and so not a button.
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn what_is_typed_comes_in_order_and_only_while_the_keyboard_is_up() {
         let mut state = State { seen: None, waiting: VecDeque::new() };
-        let start = Instant::now();
+        let start = 0;
         assert!(!state.open(start));
         state.add(Typed::Letter('x'));
         assert!(state.keep_open(start), "it opens, and what was left from before goes");
