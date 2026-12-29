@@ -58,7 +58,7 @@ wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.5.0" }
    their bindings): `wii_hw::set_texture_replacements(Some(wii_render::buttons::install(Buttons { … })?))`, with a list of which textures
    show them and where, in the format that `crates/render/src/buttons.rs` explains. The textures come out of the game's files with
    wii-formats' example `textures`, or of the game as it is played with `WII_DUMP_TEXTURES=FOLDER`, only while it draws (`drawing on`
-   in a file of orders); wii-render's example `buttons` shows what becomes of each. The setting is `buttons` in `recomplauncher.json`,
+   in a file of orders); [tools/buttons.py](tools/buttons.py) makes the list from them, and wii-render's example `buttons` shows what becomes of each. The setting is `buttons` in `recomplauncher.json`,
    and goes to `InputSettings::prompts` and, as it changes, to `wii_input::show_buttons`.
 
 lo12-recomp is a whole example. What only *Super Mario Galaxy 2* has is behind the feature `galaxy2` of `input`, `look`, `presence` and
