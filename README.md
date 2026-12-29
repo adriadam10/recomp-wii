@@ -35,7 +35,7 @@ Linux and Windows are what is tested. FaceShip's code for macOS and Android is k
 Take the crates by tag, all with the same one:
 
 ```toml
-wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.2.0" }
+wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.4.0" }
 ```
 
 1. First thing in `main`, say what the game is: `wii_game::set(Game { … })`.
