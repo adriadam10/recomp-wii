@@ -7286,7 +7286,11 @@ impl Renderer {
             if let Some(sc) = &self.swapchain {
                 let waiting = Instant::now();
                 self.turn_to(Stage::Image);
-                let acquired = self.gpu.acquire(sc, self.frames[f].acquired);
+                // (A screen slower than the console is not waited for, nor are its images: those of a
+                // compositor, a handheld's at 40 Hz, come back one a refresh whatever the present
+                // mode. The game would go as slowly; the picture is left out instead.)
+                let slow = crate::settings_menu::slower_than_the_game(self.settings.refresh_rate);
+                let acquired = self.gpu.acquire(sc, self.frames[f].acquired, !slow);
                 self.turn_to(Stage::Recording);
                 let image_wait = waiting.elapsed();
                 paced += image_wait;
@@ -7300,6 +7304,7 @@ impl Renderer {
                             self.suboptimal();
                         }
                     }
+                    Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) if slow => {}
                     Err(e) => match display_changed(e) {
                         Some(surface_lost) => {
                             self.recreate = true;

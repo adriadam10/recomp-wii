@@ -2483,8 +2483,9 @@ impl Gpu {
     }
 
     /// The next image of `sc` to draw on, signalling `acquired` when it may be: its index, and
-    /// whether the swapchain should be made again (suboptimal).
-    pub fn acquire(&self, sc: &Swapchain, acquired: vk::Semaphore) -> std::result::Result<(u32, bool), vk::Result> {
+    /// whether the swapchain should be made again (suboptimal). Without `wait`, `NOT_READY` where the
+    /// screen has them all.
+    pub fn acquire(&self, sc: &Swapchain, acquired: vk::Semaphore, wait: bool) -> std::result::Result<(u32, bool), vk::Result> {
         match &sc.fsr {
             Some(chain) => {
                 let mut index = 0;
@@ -2497,7 +2498,7 @@ impl Gpu {
             }
             None => match self.presenter.as_ref().filter(|_| sc.apart) {
                 Some(presenter) => presenter.acquire(sc.handle, acquired),
-                None => unsafe { self.swapchain_fn.acquire_next_image(sc.handle, u64::MAX, acquired, vk::Fence::null()) },
+                None => unsafe { self.swapchain_fn.acquire_next_image(sc.handle, if wait { u64::MAX } else { 0 }, acquired, vk::Fence::null()) },
             }
             .map(|(index, suboptimal)| (index, suboptimal && !sc.turned_by_compositor)),
         }

@@ -54,12 +54,26 @@ fn name() -> &'static str {
 const AXIS_BIND: f32 = 0.6;
 const AXIS_REST: f32 = 0.25;
 
+/// Whether a screen refreshing `refresh_rate` times a second shows fewer pictures than the console, which shows 59.94 (told as
+/// 59 or 60). Where each of the game's waited for its turn on such a screen, the game went slower with them: on one of 30 Hz,
+/// 20 seconds of it took 26.
+pub fn slower_than_the_game(refresh_rate: Option<u32>) -> bool {
+    refresh_rate.is_some_and(|hz| (1..59).contains(&hz))
+}
+
+/// The vsync kept to on a screen refreshing `refresh_rate` times a second, of the one chosen: none where the screen is
+/// [`slower_than_the_game`].
+pub fn vsync_on(vsync: wii_settings::Vsync, refresh_rate: Option<u32>) -> wii_settings::Vsync {
+    if slower_than_the_game(refresh_rate) { wii_settings::Vsync::Off } else { vsync }
+}
+
 /// The least time between two frames shown, for these settings on a monitor refreshing
 /// `refresh_rate` times a second: the frame-rate cap, and with vsync no more frames than the
 /// screen shows, even where the driver presents faster (a driver setting can override vsync):
 /// `vsync_margin` times the refresh rate, a little over it, so that where vsync holds, it sets
 /// the pace. `None`: as fast as frames can be drawn.
 pub fn frame_interval(cap: FramerateCap, custom: u32, vsync: wii_settings::Vsync, refresh_rate: Option<u32>, vsync_margin: f64) -> Option<Duration> {
+    let vsync = vsync_on(vsync, refresh_rate);
     let limit = match cap {
         FramerateCap::Uncapped => None,
         FramerateCap::Monitor => refresh_rate.map(|hz| hz as f64),
@@ -2044,6 +2058,15 @@ mod tests {
             point(&mut menu, Pointer::Button { at: item(0), button: egui::PointerButton::Primary, down });
         }
         assert!(!menu.is_open(), "Resume");
+    }
+
+    #[test]
+    fn a_screen_slower_than_the_console_is_not_waited_for() {
+        use wii_settings::Vsync::{Half, Off, On};
+        assert_eq!([30, 50, 58].map(|hz| vsync_on(On, Some(hz))), [Off; 3]);
+        assert_eq!([59, 60, 144].map(|hz| vsync_on(On, Some(hz))), [On; 3], "59.94 may be told as 59");
+        assert_eq!((vsync_on(On, None), vsync_on(Off, Some(60)), vsync_on(Half, Some(120))), (On, Off, Half));
+        assert_eq!(frame_interval(FramerateCap::Uncapped, 144, On, Some(30), 1.02), None);
     }
 
     #[test]

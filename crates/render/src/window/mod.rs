@@ -29,7 +29,7 @@ use crate::pairer::Pairer;
 use crate::renderer::Renderer;
 #[cfg(not(target_os = "macos"))]
 use crate::vr::Vr;
-use crate::settings_menu::{Effect, LookFiles, Pointer, Room, Running, Script, SettingsMenu, Shape, World, frame_interval};
+use crate::settings_menu::{Effect, LookFiles, Pointer, Room, Running, Script, SettingsMenu, Shape, World, frame_interval, vsync_on};
 use crate::{Options, QUEUE};
 use wii_gx::frame::Blocks;
 use wii_gx::{Command, Frame, FrameSink};
@@ -930,7 +930,7 @@ impl Menu {
         // In a headset the window never waits for the monitor: it would hold the headset up.
         if now.vsync != was.vsync && !self.in_vr {
             let aspect = PICTURE_ASPECT.get().copied().unwrap_or(crate::NATIVE_ASPECT);
-            renderer.set_shape(aspect, now.vsync);
+            renderer.set_shape(aspect, vsync_on(now.vsync, self.refresh_rate));
         }
         if (now.framerate_cap, now.framerate_custom, now.vsync) != (was.framerate_cap, was.framerate_custom, was.vsync) {
             self.paced = (now.framerate_cap, now.framerate_custom, now.vsync);
@@ -2483,6 +2483,11 @@ impl App {
         self.renderer.set_refresh_rate(refresh_rate);
         // (In a headset there is none: its runtime sets the pace.)
         let (cap, custom, vsync) = self.menu.paced;
+        let kept = vsync_on(vsync, refresh_rate);
+        if kept != vsync_on(vsync, was) && !self.in_vr {
+            eprintln!("[window] a screen of {} Hz: vsync {kept:?}", refresh_rate.unwrap_or(0));
+            self.renderer.set_shape(PICTURE_ASPECT.get().copied().unwrap_or(crate::NATIVE_ASPECT), kept);
+        }
         let interval = |rate| frame_interval(cap, custom, vsync, rate, VSYNC_MARGIN);
         if self.pace.min_interval == interval(was) {
             self.pace.min_interval = interval(refresh_rate);
@@ -2757,6 +2762,7 @@ fn finish_create(
     let mut settings = options.settings.clone();
     settings.covers_monitor = !framed;
     settings.refresh_rate = refresh_rate;
+    settings.vsync = vsync_on(settings.vsync, refresh_rate);
     // HDR needs it on for the window's screen in Windows; "automatic" paper white is how
     // bright Windows shows its own windows there. On Linux nothing says: the picture is HDR
     // where the desktop offers it (see `gpu::pick_format`), at the settings' brightness.
