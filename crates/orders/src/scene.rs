@@ -50,25 +50,28 @@ fn named(mem: Mem, part: &str) -> impl Iterator<Item = (u32, &'static String)> {
     all.iter().filter(move |(_, name)| name.contains(part)).map(|(&table, name)| (table, name))
 }
 
-/// The memory the game makes its objects in.
-fn free(mem: Mem) -> impl Iterator<Item = &'static [u8]> {
+/// The memory the game makes its objects in, and the address of each piece.
+fn free(mem: Mem) -> impl Iterator<Item = (u32, &'static [u8])> {
     let end = END.load(Ordering::Relaxed);
     BANKS.into_iter().filter_map(move |(start, size)| {
         let from = if (start..start + size).contains(&end) { end } else { start };
-        mem.bytes(from, start + size - from)
+        Some((from, mem.bytes(from, start + size - from)?))
     })
 }
 
-/// The classes with `part` in their name that have an object now, and how many.
-pub fn alive(mem: Mem, part: &str) -> BTreeMap<String, usize> {
+/// The classes with `part` in their name that have an object now, and where each of them keeps the address of the class's table:
+/// at its start, unless it comes from several classes.
+pub fn alive(mem: Mem, part: &str) -> BTreeMap<String, Vec<u32>> {
     let tables: HashMap<u32, &String> = named(mem, part).collect();
     let end = END.load(Ordering::Relaxed);
-    let mut found = BTreeMap::new();
-    for word in free(mem).flat_map(|bank| bank.as_chunks().0).map(|&bytes| u32::from_be_bytes(bytes)) {
-        if (PROGRAM..end).contains(&word)
-            && let Some(name) = tables.get(&word)
-        {
-            *found.entry((*name).clone()).or_default() += 1;
+    let mut found = BTreeMap::<String, Vec<u32>>::new();
+    for (from, bank) in free(mem) {
+        for (i, word) in bank.as_chunks().0.iter().map(|&bytes| u32::from_be_bytes(bytes)).enumerate() {
+            if (PROGRAM..end).contains(&word)
+                && let Some(name) = tables.get(&word)
+            {
+                found.entry((*name).clone()).or_default().push(from + i as u32 * 4);
+            }
         }
     }
     found
@@ -78,7 +81,7 @@ pub fn alive(mem: Mem, part: &str) -> BTreeMap<String, usize> {
 pub fn is_alive(mem: Mem, part: &str) -> bool {
     let tables: Vec<u32> = named(mem, part).map(|(table, _)| table.to_be()).collect();
     // (In blocks with no way out of one half way, for the compiler to compare many words at once.)
-    free(mem).flat_map(|bank| bank.chunks(1 << 14)).any(|block| {
+    free(mem).flat_map(|(_, bank)| bank.chunks(1 << 14)).any(|block| {
         let words = block.as_chunks().0;
         tables.iter().any(|&table| words.iter().fold(false, |found, &bytes| found | (u32::from_ne_bytes(bytes) == table)))
     })

@@ -14,7 +14,8 @@
 //!   press. `needs NAME`: what that one would press now, and for how many fields, for somebody else to do it.
 //! - `loop CLASS: ORDER, ORDER...`: those, over and over while there is an object of the class; `loop !CLASS: ...`, until there
 //!   is one.
-//! - `where`, `where PART`: the classes that have an object now, those with `Task` in their name or `PART`.
+//! - `where`, `where PART`: the classes that have an object now, those with `Task` in their name or `PART`, how many each has,
+//!   and where the first ones are.
 //! - `second` and buttons or a place (`second A 60`, `second 0.5/0.7`): the same with a second player's remote, connected
 //!   from the first of them until `second gone`. `shaking on`, `shaking off`: the remote is shaken all along.
 //! - `shot PATH`: a picture of the game, as a PNG. `draws FOLDER`: what it is drawn with (draws.rs).
@@ -65,6 +66,8 @@ const LOOK_EVERY: u32 = 6;
 const MOST_SHOT: u32 = 600;
 /// One of the game's own orders lasts no longer than this.
 const MOST_OWN: u32 = 60 * 60;
+/// `where` tells no more objects of a class than these.
+const MOST_PLACES: usize = 16;
 const FIELD: Duration = Duration::from_nanos(16_683_350);
 /// The console's date in these runs, in seconds since 2000: 1 January 2009.
 pub const DATE: u32 = 284_083_200;
@@ -279,8 +282,9 @@ impl Orders {
             },
             Order::Until(class, there) => return Ok(Some(Doing::Until(class, there, MOST_WAIT))),
             Order::Where(part) => {
-                for (class, count) in scene::alive(mem, &part) {
-                    eprintln!("ctl: alive {class} {count}");
+                for (class, objects) in scene::alive(mem, &part) {
+                    let places: Vec<_> = objects.iter().take(MOST_PLACES).map(|address| format!("{address:08X}")).collect();
+                    eprintln!("ctl: alive {class} {} at {}", objects.len(), places.join(" "));
                 }
             }
             Order::Peek(place, length) => {
