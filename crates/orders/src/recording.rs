@@ -3,7 +3,7 @@
 //! is the whole match, to the last byte: one a person played can be tried again after a change, or as many times as one likes.
 //!
 //! A line for each change: the number of the read since the order, the channel, and the remote (buttons, stick, where it points,
-//! shake, thrust and lean; numbers as their bits, for them to be the same ones). `gone` when there is none on the channel, and
+//! shake, thrust and lean, and what it feels if that is known; numbers as their bits, for them to be the same ones). `gone` when there is none on the channel, and
 //! `end` where the recording was stopped (nothing, if the game was closed first: it then ends at its last change).
 //! A real Wii Remote's own movement is not kept, only its buttons and where it points.
 
@@ -38,10 +38,14 @@ fn tape() -> std::sync::MutexGuard<'static, Option<Tape>> {
 
 fn write(held: &Held) -> String {
     let Some(remote) = held else { return "gone".into() };
-    let pair = |[a, b]: [f32; 2]| format!("{:08x}/{:08x}", a.to_bits(), b.to_bits());
+    let bits = |numbers: &[f32]| numbers.iter().map(|number| format!("{:08x}", number.to_bits())).collect::<Vec<_>>().join("/");
+    let pair = |two: [f32; 2]| bits(&two);
     let maybe = |two: Option<[f32; 2]>| two.map_or("-".into(), pair);
     let mut line = String::new();
     _ = write!(line, "{:x} {} {} {} {} {}", remote.buttons, pair(remote.stick), maybe(remote.pointer), remote.shake, remote.thrust, maybe(remote.lean));
+    if let Some(pull) = remote.pull {
+        _ = write!(line, " {}", bits(&pull));
+    }
     line
 }
 
@@ -49,13 +53,15 @@ fn read(what: &str) -> Option<Held> {
     if what == "gone" {
         return Some(None);
     }
-    let pair = |two: &str| {
-        let (a, b) = two.split_once('/')?;
-        let number = |bits| u32::from_str_radix(bits, 16).ok().map(f32::from_bits);
-        Some([number(a)?, number(b)?])
-    };
+    fn numbers<const N: usize>(text: &str) -> Option<[f32; N]> {
+        let read = text.split('/').map(|bits| u32::from_str_radix(bits, 16).ok().map(f32::from_bits)).collect::<Option<Vec<_>>>()?;
+        read.try_into().ok()
+    }
+    let pair = numbers::<2>;
     let maybe = |two: &str| if two == "-" { Some(None) } else { pair(two).map(Some) };
-    let [buttons, stick, pointer, shake, thrust, lean] = what.split(' ').collect::<Vec<_>>().try_into().ok()?;
+    let mut words: Vec<_> = what.split(' ').collect();
+    let pull = if words.len() == 7 { Some(numbers(words.pop()?)?) } else { None };
+    let [buttons, stick, pointer, shake, thrust, lean] = words.try_into().ok()?;
     Some(Some(Remote {
         buttons: u32::from_str_radix(buttons, 16).ok()?,
         stick: pair(stick)?,
@@ -63,6 +69,7 @@ fn read(what: &str) -> Option<Held> {
         shake: shake.parse().ok()?,
         thrust: thrust.parse().ok()?,
         lean: maybe(lean)?,
+        pull,
         real: None,
     }))
 }
@@ -161,7 +168,8 @@ mod tests {
     fn what_was_done_is_done_again_at_the_same_reads() {
         let path = std::env::temp_dir().join(format!("wii-recording-{}", std::process::id()));
         let held = |buttons, x| Some(Remote { buttons, pointer: Some([x, -0.3]), lean: Some([0.1, 0.2]), shake: true, ..Remote::default() });
-        let played = [(0, held(0, 0.1)), (1, None), (0, held(button::A, 0.1)), (1, None), (0, held(button::A, 0.1)), (1, held(0, 0.7)), (0, held(0, 1.0 / 3.0)), (1, None)];
+        let felt = held(0, 1.0 / 3.0).map(|remote| Remote { pull: Some([0.1, -1.0, 2.7]), ..remote });
+        let played = [(0, held(0, 0.1)), (1, None), (0, held(button::A, 0.1)), (1, None), (0, held(button::A, 0.1)), (1, held(0, 0.7)), (0, felt), (1, None)];
         let mut tape = Tape::Record { file: BufWriter::new(File::create(&path).unwrap()), reads: 0, last: [None; PLAYERS] };
         for (chan, held) in played {
             assert_eq!(tape.through(chan, || held), held);

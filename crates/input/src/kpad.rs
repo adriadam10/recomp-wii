@@ -52,7 +52,7 @@ const REST: [f32; 3] = [0.0, -1.0, 0.0];
 /// The remote at rest as a gamepad that feels which way is up is held (rolled right, tipped
 /// forwards, in radians: [`crate::motion::lean`]): the events that ask for the remote to be tilted
 /// get the pad's own tilt, literally. Signs as in `wiimote::protocol::as_the_game_has_it`.
-fn held(lean: Option<[f32; 2]>) -> [f32; 3] {
+pub fn held(lean: Option<[f32; 2]>) -> [f32; 3] {
     let Some([right, forwards]) = lean.filter(|lean| lean.iter().all(|angle| angle.is_finite())) else { return REST };
     [-right.sin(), -right.cos() * forwards.cos(), right.cos() * forwards.sin()]
 }
@@ -279,6 +279,8 @@ pub struct Synth {
     since_shake: u32,
     /// The strokes of the shake it is in.
     strokes: [[f32; 3]; 2],
+    /// What the remote felt at the end of the last read, if that was told ([`Remote::pull`]).
+    pulled: Option<[f32; 3]>,
     /// A Nunchuk is plugged in (the first player's remote); the second player's has none.
     nunchuk: bool,
     /// The last record was a real remote's, and what that remote felt at the end of the last
@@ -309,6 +311,7 @@ impl Synth {
             shake_left: 0,
             since_shake: SHAKE_PERIOD,
             strokes: SHAKE,
+            pulled: None,
             nunchuk: true,
             was_real: false,
             real_before: Moment::REST,
@@ -368,6 +371,12 @@ impl Synth {
                 self.shake_left -= 1;
                 let stroke = usize::from(self.shake_left < STROKE_SAMPLES);
                 (self.strokes[stroke], NUNCHUK_SHAKE[stroke])
+            } else if let Some(to) = remote.pull {
+                // (Evenly from the last read's, as a hand moves: the game tells a swing by how
+                // it changes from one sample to the next.)
+                let from = self.pulled.unwrap_or(to);
+                let part = (i + 1) as f32 / n as f32;
+                (at_most([0, 1, 2].map(|axis| from[axis] + (to[axis] - from[axis]) * part), MOST_PULLS), REST)
             } else {
                 (held(remote.lean), REST)
             };
@@ -443,6 +452,7 @@ impl Synth {
         }
         self.pos = remote.pointer.map(|_| prev_pos).or(self.pos);
         self.pointing = remote.pointer.is_some();
+        self.pulled = remote.pull;
         if let Some(real) = &remote.real {
             self.real_before = real.last;
         }
@@ -467,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_remote_alone_says_so_and_carries_no_stick() {
-        let remote = Remote { buttons: button::A, stick: [0.5, 0.5], pointer: Some([0.1, 0.2]), shake: false, thrust: false, lean: None, real: None };
+        let remote = Remote { buttons: button::A, stick: [0.5, 0.5], pointer: Some([0.1, 0.2]), shake: false, thrust: false, lean: None, pull: None, real: None };
         let mut repeat = game_repeat();
         let alone = Synth::core().read(&remote, FRAME, 16, &mut repeat);
         let r = alone[0];
@@ -477,6 +487,21 @@ mod tests {
         // The first player's still has its Nunchuk.
         let with = Synth::new().read(&remote, FRAME, 16, &mut game_repeat());
         assert_eq!((with[0].dev_type, with[0].stick), (DEV_NUNCHUK, [0.5, 0.5]));
+    }
+
+    #[test]
+    fn what_a_gamepad_feels_is_what_the_remote_does() {
+        let mut synth = Synth::core();
+        let mut read = |remote: &Remote| synth.read(remote, FRAME, 16, &mut Repeat::default());
+        let feels = |pull| Remote { pull: Some(pull), lean: Some([0.5, 0.5]), ..Remote::default() };
+        assert_eq!(read(&feels(REST))[0].acc, REST, "it goes before the lean");
+        // Swung to the right: there by the newest of the read's records, and evenly on the way.
+        let records = read(&feels([2.0, -1.0, 0.0]));
+        assert_eq!(records[0].acc, [2.0, -1.0, 0.0]);
+        assert!(records.windows(2).all(|two| two[0].acc[0] > two[1].acc[0]) && records[records.len() - 1].acc[0] > 0.0);
+        assert_eq!(read(&feels([9.0, 0.0, 0.0]))[0].acc[0], MOST_PULLS, "no more than the console's library says");
+        // A shake asked for with a button still is one.
+        assert_eq!(read(&Remote { shake: true, ..feels(REST) })[0].acc, SHAKE[0]);
     }
 
     #[test]

@@ -125,6 +125,13 @@ pub fn lean(up: [f32; 3]) -> [f32; 2] {
     [(-up[0]).clamp(-1.0, 1.0).asin(), up[2].atan2(up[1])]
 }
 
+/// What a remote held as the pad is feels when the pad feels `accel` ([`Motion::accel`]), along
+/// the remote's axes as KPAD has them.
+pub fn pull(accel: [f32; 3]) -> [f32; 3] {
+    let [right, up, towards] = accel;
+    [right, -up, towards]
+}
+
 /// What one gamepad's sensors have shown so far.
 #[derive(Clone, Debug, Default)]
 pub struct Feel {

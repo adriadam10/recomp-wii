@@ -80,6 +80,10 @@ pub struct Remote {
     /// How far a gamepad that feels which way is up is leant (rolled right, tipped forwards, in
     /// radians: [`motion::lean`]), while the settings let it tilt the remote.
     pub lean: Option<[f32; 2]>,
+    /// What the remote feels, in g, along its own axes as KPAD has them (lying flat it reads
+    /// [0, -1, 0]), when that is known and not made up from `lean`, which it goes before. A
+    /// gamepad's own sensors give it to a game that asks for it ([`feel_as_is`]).
+    pub pull: Option<[f32; 3]>,
     /// How a real Wii Remote in the player's hand moved since the last read ([`wiimote`]): the
     /// records the game reads then carry that remote's own acceleration, so its shakes and
     /// tilts are the player's, and `shake` and `lean` only add to them.
@@ -741,6 +745,10 @@ struct Host {
     /// that has any), and what they have shown.
     motion: Option<Motion>,
     feel: Feel,
+    /// The game takes what a gamepad feels as it is ([`feel_as_is`]).
+    as_is: bool,
+    /// The second player's gamepad is a whole remote ([`second_is_whole`]).
+    second_whole: bool,
     /// What the pointer follows while the setting is automatic, and where the cursor was when
     /// it was last looked at.
     pointing: Pointing,
@@ -809,6 +817,8 @@ impl Host {
             stick_pointer: [0.0, 0.0],
             motion: None,
             feel: Feel::default(),
+            as_is: false,
+            second_whole: false,
             pointing: Pointing::Mouse,
             cursor_seen: None,
             tracker: Tracker::default(),
@@ -1108,6 +1118,12 @@ impl Host {
         }
     }
 
+    /// What a remote feels held as a gamepad that says `motion` is, if the game and the settings want it so.
+    fn felt_as_is(&self, motion: Option<Motion>) -> Option<[f32; 3]> {
+        let wanted = self.as_is && self.settings.motion_shake && self.settings.motion_tilt;
+        motion.and_then(|motion| motion.accel).filter(|_| wanted).map(motion::pull)
+    }
+
     fn sample(&mut self) -> Remote {
         let now = Instant::now();
         let dt = self.last_sample.map_or(0.0, |t| (now - t).as_secs_f32().min(0.1));
@@ -1173,7 +1189,8 @@ impl Host {
         let mut remote = map_picking(&self.settings, &self.desk, pad.as_ref(), self.picking);
         remote = join(remote, self.by_finger());
         remote.buttons |= std::mem::take(&mut self.tapped) | self.held;
-        remote.shake |= std::mem::take(&mut self.tapped_shake) || felt.shake && self.settings.motion_shake;
+        remote.pull = self.felt_as_is(self.motion);
+        remote.shake |= std::mem::take(&mut self.tapped_shake) || felt.shake && self.settings.motion_shake && remote.pull.is_none();
         // The mouse's taps are the second player's to use up, if that player's remote is
         // being read at all.
         if self.settings.co_star == CoStar::Mouse && std::mem::take(&mut self.second.read) {
@@ -1336,7 +1353,8 @@ impl Host {
                 // Either stick points: the one pushed further.
                 let (left, right) = (pad.stick(true), pad.stick(false));
                 let len = |v: [f32; 2]| v[0] * v[0] + v[1] * v[1];
-                let speed = stick_pointer_speed(if len(left) >= len(right) { left } else { right }, self.settings.pointer_deadzone, self.aspect);
+                let points = if len(left) >= len(right) && !self.second_whole { left } else { right };
+                let speed = stick_pointer_speed(points, self.settings.pointer_deadzone, self.aspect);
                 let speed = if self.settings.invert_pointer { [speed[0], -speed[1]] } else { speed };
                 let s = self.settings.pointer_sensitivity * dt;
                 let at = &mut self.second.stick_pointer;
@@ -1344,9 +1362,17 @@ impl Host {
                 if pad.button(PadButton::LeftThumb) || pad.button(PadButton::RightThumb) {
                     *at = [0.0, 0.0];
                 }
+                let at = *at;
+                if self.second_whole {
+                    let pull = self.felt_as_is(self.second.motion);
+                    let remote = map_picking(&self.settings, &Desk::default(), Some(&pad), [false; 2]);
+                    let shake = remote.shake || felt.shake && self.settings.motion_shake && pull.is_none();
+                    let lean = felt.up.filter(|_| self.settings.motion_tilt).map(motion::lean);
+                    return Some(Remote { pointer: Some(at), shake, lean, pull, ..remote });
+                }
                 let (buttons, shake) = second_pad_buttons(&pad, self.settings.trigger_threshold);
                 let shake = shake || felt.shake && self.settings.motion_shake;
-                Some(Remote { buttons, pointer: Some(*at), shake, ..Remote::default() })
+                Some(Remote { buttons, pointer: Some(at), shake, ..Remote::default() })
             }
         }
     }
@@ -1594,6 +1620,7 @@ fn join(desk: Remote, vr: Remote) -> Remote {
         // The hand's, played in a headset: a gamepad left lying beside it leans the same way
         // all the while.
         lean: vr.lean.or(desk.lean),
+        pull: vr.pull.or(desk.pull.filter(|_| vr.lean.is_none())),
         real: desk.real,
     }
 }
@@ -2122,6 +2149,21 @@ pub fn sample() -> Remote {
     with_host(Host::sample)
 }
 
+/// Whether the game wants what a gamepad with sensors feels as it is ([`Remote::pull`]), for one
+/// that tells which way a swing goes or that the remote is swung round, instead of being told of
+/// a `shake`, which goes one way whatever the hand did. (The settings that keep a gamepad from
+/// shaking or tilting the remote still count.)
+pub fn feel_as_is(on: bool) {
+    with_host(|h| h.as_is = on);
+}
+
+/// Whether the second player's gamepad is a whole remote, with the first one's bindings: its
+/// D-pad, its stick and every button. (Without it, it points and has A, B and the shake: what a
+/// second remote does in a game where it only helps.)
+pub fn second_is_whole(on: bool) {
+    with_host(|h| h.second_whole = on);
+}
+
 /// The second player's remote as it is held now (it has no Nunchuk), or `None` while there is
 /// no second player (see [`CoStar`]). To be read after [`sample`].
 pub fn sample_second() -> Option<Remote> {
@@ -2645,6 +2687,21 @@ mod tests {
     }
 
     #[test]
+    fn a_game_that_asks_has_what_the_gamepad_feels_and_no_shake_made_of_it() {
+        let swung = |as_is: bool, allowed: bool| {
+            let mut h = Host::new();
+            (h.as_is, h.settings.motion_shake) = (as_is, allowed);
+            let motion = Motion { accel: Some([3.0, 1.0, 0.5]), ..Motion::default() };
+            h.test_pads = vec![Connected { motion: Some(motion), ..plugged(PadKind::PlayStation, Pad::default()) }];
+            let remote = h.sample();
+            (remote.pull, remote.shake)
+        };
+        assert_eq!(swung(true, true), (Some([3.0, -1.0, 0.5]), false));
+        assert_eq!(swung(false, true), (None, true));
+        assert_eq!(swung(true, false), (None, false));
+    }
+
+    #[test]
     fn a_read_that_is_not_the_games_leaves_the_motion_for_the_game() {
         let mut h = Host::new();
         h.settings.motion_shake = true;
@@ -2796,6 +2853,7 @@ mod tests {
             shake: true,
             thrust: false,
             lean: Some([0.2, 0.0]),
+            pull: None,
         };
         // No headset: no second player.
         h.sample();
@@ -2915,6 +2973,30 @@ mod tests {
         h.settings.pointer_source = PointerSource::RightStick;
         h.desk = desk(&[Key::KeyL], &[]);
         assert_eq!(h.point(None, Felt::default(), 0.05), Some(before));
+    }
+
+    #[test]
+    fn the_second_gamepad_is_a_whole_remote_for_a_game_that_asks() {
+        let mut h = Host::new();
+        h.settings.co_star = CoStar::Gamepad;
+        let mut two = Pad::default();
+        two.set_button(PadButton::DPadLeft, true);
+        two.set_button(PadButton::Start, true);
+        two.set_axis(PadAxis::LeftStickX, 1.0);
+        let motion = Motion { accel: Some([0.0, 1.0, 0.0]), ..Motion::default() };
+        h.test_pads = vec![plugged(PadKind::Xbox, Pad::default()), Connected { motion: Some(motion), ..plugged(PadKind::Switch, two) }];
+        let mut read = |whole: bool| {
+            (h.second_whole, h.as_is) = (whole, whole);
+            h.sample();
+            h.second.last_sample = Some(Instant::now() - std::time::Duration::from_millis(50));
+            h.sample_second().unwrap()
+        };
+        let helper = read(false);
+        assert_eq!((helper.buttons, helper.stick, helper.pull), (0, [0.0, 0.0], None));
+        assert!(helper.pointer.unwrap()[0] > 0.0, "either stick points");
+        let whole = read(true);
+        assert_eq!((whole.buttons, whole.stick, whole.pull), (button::LEFT | button::PLUS, [1.0, 0.0], Some([0.0, -1.0, 0.0])));
+        assert_eq!(whole.pointer, helper.pointer, "the left stick is the player's, not the pointer's");
     }
 
     #[test]
