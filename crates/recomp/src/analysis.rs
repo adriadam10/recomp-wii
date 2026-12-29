@@ -6,6 +6,7 @@
 //! 2. **Gap entries**: after tracing everything reachable from call entries, the first untraced
 //!    instruction after traced code starts a new function (this finds functions that are only
 //!    reached through vtables or callbacks, since functions are laid out back to back).
+//!    A table of functions that one is picked from by a tail call is no switch: its functions are of these, or pointer entries.
 //! 3. **Pointer entries**: code addresses stored in data or built by `lis`/`addi` that are not
 //!    already entries and are not switch-table targets. These get their own function so an
 //!    indirect call to them always resolves.
@@ -511,8 +512,13 @@ fn constant_defs(code: &Code, from: u32, reg: usize) -> Vec<u32> {
     out
 }
 
+/// Whether a function starts at `addr`: it makes room for itself on the stack (`stwu r1, -N(r1)`), which no case of a switch does.
+fn makes_a_frame(code: &Code, addr: u32) -> bool {
+    code.word(addr).is_some_and(|word| word & 0xFFFF_8000 == 0x9421_8000)
+}
+
 /// Reads switch-table entries at `table`, or `None` if it does not look like a table for the
-/// jump at `bctr`.
+/// jump at `bctr`: one of functions, called by index as the last thing a function does, looks the same but for what it points to.
 fn read_jump_table(code: &Code, dol: &Dol, table: u32, bound: Option<u32>, bctr: u32) -> Option<Vec<u32>> {
     const MAX_ENTRIES: u32 = 2048;
     const MAX_DISTANCE: u32 = 0x1_0000;
@@ -530,6 +536,13 @@ fn read_jump_table(code: &Code, dol: &Dol, table: u32, bound: Option<u32>, bctr:
             break;
         }
         targets.push(entry.unwrap());
+    }
+    if let Some(function) = targets.iter().position(|&target| makes_a_frame(code, target)) {
+        // (Without a bound, what comes after a switch's table may have been read with it.)
+        if bound.is_some() || function < 2 {
+            return None;
+        }
+        targets.truncate(function);
     }
     // Without a bound, a single plausible entry is too weak to trust.
     let enough = if bound.is_some() { !targets.is_empty() } else { targets.len() >= 2 };
@@ -635,6 +648,31 @@ mod tests {
         assert_eq!(a.entries.len(), 1, "case labels are not functions");
         assert_eq!(starts(&a.functions[0]), vec![0, 0x20, 0x24, 0x28]);
         assert!(a.stats.indirect_jumps.is_empty());
+    }
+
+    #[test]
+    fn table_of_functions_is_no_switch() {
+        // As the switch above, but what the table points to are functions: 20: stwu r1, -0x20(r1) ; 24: blr ; 28: nop ; 2C: blr
+        let text = [
+            0x2803_0001, // cmplwi r3, 1
+            0x4181_0024, // bgt +0x24
+            0x3C80_8000, // lis r4, 0x8000
+            0x5463_103A, // slwi r3, r3, 2
+            0x3884_5000, // addi r4, r4, 0x5000
+            0x7C84_182E, // lwzx r4, r4, r3
+            0x7C89_03A6, // mtctr r4
+            0x4E80_0420, // bctr
+            0x9421_FFE0, // stwu r1, -0x20(r1)
+            BLR,
+            NOP,
+            BLR,
+        ];
+        let a = Analysis::run(&dol(&text, &[BASE + 0x20, BASE + 0x28]));
+        assert!(a.jump_tables.is_empty());
+        assert_eq!(a.stats.indirect_jumps, vec![BASE + 0x1C]);
+        for function in [BASE + 0x20, BASE + 0x28] {
+            assert!(a.functions.iter().any(|f| f.entry == function));
+        }
     }
 
     #[test]
