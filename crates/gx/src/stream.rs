@@ -198,6 +198,9 @@ pub struct CommandStream {
     tmem: Vec<u8>,
 
     sink: Option<FrameSink>,
+    /// Whether anybody looks at the frames from the next one on, and at this one (see [`CommandStream::set_unseen`]).
+    unseen: bool,
+    unseen_now: bool,
     frame: Frame,
     frame_number: u64,
     /// Display copies so far: the pictures shown (see [`Frame::picture`]).
@@ -345,6 +348,8 @@ impl CommandStream {
             tev_konst: [[0; 4]; 4],
             tmem: vec![0; 0x10_0000],
             sink: None,
+            unseen: false,
+            unseen_now: false,
             frame_number: 0,
             shown: 0,
             textures: TextureCache::default(),
@@ -650,6 +655,12 @@ impl CommandStream {
     /// Attaches a renderer. Without one, draws are only counted.
     pub fn set_sink(&mut self, sink: FrameSink) {
         self.sink = Some(sink);
+    }
+
+    /// Development aid: nobody looks at the frames from the next one on, so nothing is worked out to draw them (vertices
+    /// and textures); they still go to the renderer, with their copies of the framebuffer, which have a place in memory.
+    pub fn set_unseen(&mut self, unseen: bool) {
+        self.unseen = unseen;
     }
 
     /// Shows the HD texture pack's copies, for the textures whose keys are given, or none.
@@ -1209,8 +1220,8 @@ impl CommandStream {
     /// A draw the game wrote to the pipe (or one of a run that is not kept): its vertices go
     /// into the frame.
     fn draw(&mut self, opcode: u8, data: &[u8], count: usize, mem: Mem) {
-        // Too few vertices to make anything.
-        if index_count((opcode >> 3) & 7, count as u32) == 0 {
+        // Too few vertices to make anything, or nobody to see it.
+        if self.unseen_now || index_count((opcode >> 3) & 7, count as u32) == 0 {
             return;
         }
         self.resolve_textures(mem);
@@ -1464,6 +1475,11 @@ impl CommandStream {
     /// run took.
     fn draw_run(&mut self, rest: &[u8], at: usize, mem: Mem) -> usize {
         let run = self.scan_run(rest);
+        if self.unseen_now {
+            self.stats.primitives += run.draws as u64;
+            self.stats.vertices += run.vertices as u64;
+            return run.len;
+        }
         if run.index_count != 0 {
             self.resolve_textures(mem);
         }
@@ -1803,6 +1819,7 @@ impl CommandStream {
         }
         self.token_at = None;
         sink(frame);
+        self.unseen_now = self.unseen;
         // Draws in the frame just sent may still use these.
         self.frame.evictions.append(&mut self.retired);
         self.frame.geometry_evictions.append(&mut self.retired_geometry);
@@ -2437,6 +2454,24 @@ mod tests {
         }
         assert!(frames[1..].iter().all(|f| f.geometry_uploads.is_empty() && f.vertices.is_empty()));
         assert_eq!((gx.stats.primitives, gx.stats.vertices), (14, 42));
+    }
+
+    #[test]
+    fn a_frame_nobody_sees_has_nothing_to_draw_and_the_next_one_seen_has_it_all() {
+        let mem = Mem::new();
+        let mut gx = CommandStream::new();
+        let frames = collect(&mut gx);
+        write_array(mem, &ARRAY_A);
+        write_triangle_list(mem, [0, 1, 2]);
+        gx.set_unseen(true);
+        play(&mut gx, mem, 3);
+        gx.set_unseen(false);
+        play(&mut gx, mem, 2);
+
+        let drawn: Vec<usize> = frames.lock().unwrap().iter().map(|f| the_draws(f).len()).collect();
+        // (Each from the frame after it is said.)
+        assert_eq!(drawn, [1, 0, 0, 0, 1]);
+        assert_eq!((gx.stats.primitives, gx.stats.vertices), (5, 15));
     }
 
     #[test]

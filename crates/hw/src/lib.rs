@@ -562,6 +562,12 @@ pub fn set_frame_sink(sink: gx::FrameSink) {
     machine().bus.graphics.lock().unwrap().stream.set_sink(sink);
 }
 
+/// Development aid: whether nobody looks at the frames from the next one on, so that a test run does not work out what to
+/// draw (see [`gx::stream::CommandStream::set_unseen`]).
+pub fn set_unseen(unseen: bool) {
+    machine().bus.graphics.lock().unwrap().stream.set_unseen(unseen);
+}
+
 /// Shows the HD texture pack's copies of the textures whose keys are given (see
 /// `wii_hd::texture_key`) in their place, or, with `None`, the game's own textures.
 pub fn set_hd_pack(keys: Option<std::sync::Arc<std::collections::HashSet<u64>>>) {
