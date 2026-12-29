@@ -60,7 +60,9 @@ pub fn held(lean: Option<[f32; 2]>) -> [f32; 3] {
 /// A shake is a stroke up and one down. The 100 m looks at one sample a picture: it takes the
 /// strongest pull over 1.5 g for the start of a stroke, and counts a step when one of over 1.05 g
 /// points the other way. Going back to rest (1 g down) is not one. The twist axis (z) stays still.
-const SHAKE: [[f32; 3]; 2] = [[0.0, 2.5, 0.0], [0.0, -3.0, 0.0]];
+/// Some moves ask for as hard a swing as a real remote feels: London 2012's uneven bars want 3 g
+/// as the gymnast lands, and with 2.5 g it could not be done.
+const SHAKE: [[f32; 3]; 2] = [[0.0, 3.2, 0.0], [0.0, -3.2, 0.0]];
 /// KPAD clamps Nunchuk acceleration to ±2.1 g.
 const NUNCHUK_SHAKE: [[f32; 3]; 2] = [[0.0, 2.1, 0.0], [0.0, -2.1, 0.0]];
 /// A shake that is a thrust, along the remote, with the weight still there.
@@ -660,11 +662,11 @@ mod tests {
     fn a_shake_goes_where_the_stick_is_pushed() {
         assert_eq!(strokes([0.0, 0.0]), SHAKE);
         assert_eq!(strokes([0.2, -0.2]), SHAKE);
-        // To the right, and back harder.
-        assert_eq!(strokes([1.0, 0.0]).map(|[x, y, _]| (x, y.abs())), [(2.5, 0.0), (-3.0, 0.0)]);
+        // To the right, and back.
+        assert_eq!(strokes([1.0, 0.0]).map(|[x, y, _]| (x, y.abs())), [(3.2, 0.0), (-3.2, 0.0)]);
         // Down first is what a shake is without the stick; up is the other way round.
-        assert_eq!(strokes([0.0, -0.8]), SHAKE);
-        assert_eq!(strokes([0.0, 1.0]).map(|[_, y, _]| y), [-2.5, 3.0]);
+        assert_eq!(strokes([0.0, -1.0]), SHAKE);
+        assert_eq!(strokes([0.0, 1.0]).map(|[_, y, _]| y), [-3.2, 3.2]);
     }
 
     #[test]
@@ -764,7 +766,7 @@ mod tests {
         // A shake asked for by a key is added to what the remote feels.
         let shaken = Remote { shake: true, ..real(&[now], now) };
         let r = s.read(&shaken, four, 120, &mut game_repeat());
-        assert!(near(r[0].acc[0], 0.6) && near(r[0].acc[1], -0.8 + 3.5) && near(r[0].nunchuk_acc[1], 2.1));
+        assert!(near(r[0].acc[0], 0.6) && near(r[0].acc[1], -0.8 + SHAKE[0][1] - REST[1]) && near(r[0].nunchuk_acc[1], 2.1));
         // How it sees the sensor bar lie and how far off are the records' too.
         let mut seeing = real(&[now], now);
         seeing.real.as_mut().unwrap().horizon = Some(([0.0, -1.0], 2.25));
