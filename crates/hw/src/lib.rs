@@ -21,6 +21,7 @@ pub mod saves;
 pub mod mods;
 mod riivolution;
 pub mod sched;
+pub mod steps;
 mod timers;
 
 pub use bus::AudioSink;
@@ -460,34 +461,51 @@ pub fn install(mem: Mem, os: GuestOs, paths: Paths, on_attention: fn()) -> std::
     let first = clock::now() + bus::FIELD_NANOS;
     set_next_field(first);
     m.timers.schedule(Event::VideoField, first);
+    if clock::is_stepped() {
+        steps::watch();
+        return Ok(());
+    }
     std::thread::Builder::new()
         .name("timers".into())
         .spawn(move || {
             start_thread();
-            m.timers.run(|event, due| match event {
-                Event::Decrementer => m.irq.fire_decrementer(),
-                Event::VideoField => {
-                    let now = clock::now();
-                    if field_held(now) {
-                        m.timers.schedule(Event::VideoField, now + GATE_LOOK);
-                        return;
-                    }
-                    // Keep a steady cadence, but do not try to catch up after a long stall.
-                    let next = due + bus::FIELD_NANOS;
-                    let next = if next > now { next } else { now + bus::FIELD_NANOS };
-                    set_next_field(next);
-                    m.video_field();
-                    m.timers.schedule(Event::VideoField, next);
-                }
-                Event::AudioFrame => m.audio_frame(due),
-            })
+            m.timers.run(|event, due| m.fire(event, due))
         })
         .expect("spawn timer thread");
     Ok(())
 }
 
+impl Machine {
+    /// What `event`, due at the guest time `due`, does.
+    fn fire(&self, event: Event, due: u64) {
+        match event {
+            Event::Decrementer => self.irq.fire_decrementer(),
+            Event::VideoField => {
+                let now = clock::now();
+                if clock::is_stepped() {
+                    // The renderer's room for another frame is waited for by the host alone.
+                    while FIELD_GATE.get().is_some_and(|gate| gate()) {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    steps::field();
+                } else if field_held(now) {
+                    self.timers.schedule(Event::VideoField, now + GATE_LOOK);
+                    return;
+                }
+                // Keep a steady cadence, but do not try to catch up after a long stall.
+                let next = due + bus::FIELD_NANOS;
+                let next = if next > now { next } else { now + bus::FIELD_NANOS };
+                set_next_field(next);
+                self.video_field();
+                self.timers.schedule(Event::VideoField, next);
+            }
+            Event::AudioFrame => self.audio_frame(due),
+        }
+    }
+}
+
 /// Sets the console's clock to the player's own, as the console's menu does before it starts a
-/// game. Call before guest code runs.
+/// game, or to the one a run by steps has. Call before guest code runs.
 pub fn set_clock() {
     wii_runtime::cpu::set_time_base(u64::from(exi::console_seconds()) * TIMEBASE_HZ);
 }

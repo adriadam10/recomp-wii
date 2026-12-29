@@ -8,8 +8,12 @@
 //! as far away as it was when the hold began, and nothing has to catch up.
 //!
 //! Times are nanoseconds of guest time since the clock was first read.
+//!
+//! It can also leave the host's clock altogether ([`step`]): then no time passes but what the hardware makes pass, from
+//! one event to the next, and a run with the same input is the same run, however fast the host is. For tests.
 
 use crate::cpu::TIMEBASE_HZ;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -113,14 +117,51 @@ fn clock() -> &'static Mutex<Clock> {
     CLOCK.get_or_init(|| Mutex::new(Clock::new(Instant::now())))
 }
 
+/// The guest time while it goes by steps, and who is told that the guest has read it.
+static STEPPED_AT: AtomicU64 = AtomicU64::new(0);
+static STEPPED: OnceLock<fn()> = OnceLock::new();
+/// What passes each time the guest reads the time base or a register of the hardware: code that waits by reading one over
+/// and over gets there.
+const READ_TAKES: u64 = 1_000;
+
+/// From now on the clock goes by steps alone ([`step_to`]). `read` is called on the guest's thread after each reading
+/// that takes time ([`taken`]), for whatever has come due by then. To be called before anything else reads the clock.
+pub fn step(read: fn()) {
+    if STEPPED.set(read).is_err() {
+        panic!("the clock goes by steps already");
+    }
+}
+
+/// Whether the clock goes by steps.
+pub fn is_stepped() -> bool {
+    STEPPED.get().is_some()
+}
+
+/// The guest has read the time base or a register: by steps, that takes a moment.
+pub fn taken() {
+    if let Some(read) = STEPPED.get() {
+        STEPPED_AT.fetch_add(READ_TAKES, Ordering::Relaxed);
+        read();
+    }
+}
+
+/// Makes it the guest time `at`, if it is not later already, while the clock goes by steps.
+pub fn step_to(at: u64) {
+    STEPPED_AT.fetch_max(at, Ordering::Relaxed);
+}
+
 /// Guest time now, in nanoseconds.
 pub fn now() -> u64 {
+    if is_stepped() {
+        return STEPPED_AT.load(Ordering::Relaxed);
+    }
     let clock = clock().lock().unwrap();
     clock.guest(Instant::now())
 }
 
-/// The 64-bit time base now.
+/// The 64-bit time base now, for the guest.
 pub fn time_base() -> u64 {
+    taken();
     ticks(now())
 }
 
@@ -134,8 +175,12 @@ pub fn nanos(ticks: u64) -> u64 {
     (ticks as u128 * 1_000_000_000).div_ceil(TIMEBASE_HZ as u128) as u64
 }
 
-/// How long the host waits until the guest time `deadline`.
+/// How long the host waits until the guest time `deadline`. (By steps, it comes when the guest gets there: that is no
+/// time of the host's.)
 pub fn wait(deadline: u64) -> Wait {
+    if is_stepped() {
+        return if deadline <= now() { Wait::Now } else { Wait::Held };
+    }
     let clock = clock().lock().unwrap();
     clock.wait(deadline, Instant::now())
 }
@@ -143,10 +188,9 @@ pub fn wait(deadline: u64) -> Wait {
 /// When, by the host's clock, the guest time `deadline` comes (now, if it has come), as the
 /// clock runs at present. `None` while it stands still.
 pub fn host_time(deadline: u64) -> Option<Instant> {
-    let now = Instant::now();
-    match clock().lock().unwrap().wait(deadline, now) {
-        Wait::Now => Some(now),
-        Wait::After(wait) => Some(now + wait),
+    match wait(deadline) {
+        Wait::Now => Some(Instant::now()),
+        Wait::After(wait) => Some(Instant::now() + wait),
         Wait::Held => None,
     }
 }

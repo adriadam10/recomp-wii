@@ -50,7 +50,7 @@ wii-hw = { git = "https://github.com/adriadam10/recomp-wii", tag = "v0.2.0" }
 lo12-recomp is a whole example. What only *Super Mario Galaxy 2* has is behind the feature `galaxy2` of `input`, `look`, `presence` and
 `render`, which is off.
 
-**A version that changes `dol`, `ppc`, `recomp`, `runtime` or `library/src/compile.rs` makes every player compile their game again**, some
+**A version that changes `dol`, `ppc`, `recomp`, `runtime` (but for its `clock.rs`) or `library/src/compile.rs` makes every player compile their game again**, some
 ten minutes: the port's changelog should say so.
 
 ## Building

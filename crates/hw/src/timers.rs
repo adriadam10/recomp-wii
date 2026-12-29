@@ -42,6 +42,17 @@ impl Timers {
         self.deadlines.lock().unwrap()[Timers::slot(event)] = None;
     }
 
+    /// The next event, if it is due by `until`, and when it was due: it is no longer scheduled. For a clock that goes by steps,
+    /// where the guest's own thread takes each event, and not the timer thread.
+    pub fn take(&self, until: u64) -> Option<(u64, Event)> {
+        let mut deadlines = self.deadlines.lock().unwrap();
+        let (at, i) = deadlines.iter().enumerate().filter_map(|(i, d)| d.map(|at| (at, i))).min()?;
+        (at <= until).then(|| {
+            deadlines[i] = None;
+            (at, EVENTS[i])
+        })
+    }
+
     /// The guest's clock was stopped, started or changed speed: the wait is worked out again.
     pub fn clock_changed(&self) {
         // Taken and let go, so that a thread between working out its wait and starting it has
@@ -85,5 +96,21 @@ impl Timers {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_taken_in_the_order_they_are_due() {
+        let timers = Timers::default();
+        timers.schedule(Event::AudioFrame, 30);
+        timers.schedule(Event::VideoField, 20);
+        timers.schedule(Event::Decrementer, 20);
+        assert_eq!(timers.take(19), None);
+        let taken: Vec<_> = std::iter::from_fn(|| timers.take(30)).collect();
+        assert_eq!(taken, [(20, Event::Decrementer), (20, Event::VideoField), (30, Event::AudioFrame)]);
     }
 }

@@ -114,6 +114,12 @@ impl Irq {
         result
     }
 
+    /// Whether the guest has something to stop for.
+    pub fn pending(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.deliverable() || state.attention
+    }
+
     /// Blocks until something is deliverable or the timeout passes.
     pub fn wait(&self, timeout: Duration) {
         let state = self.state.lock().unwrap();

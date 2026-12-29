@@ -21,7 +21,8 @@
 //! and simply returns.
 
 use crate::irq::Pending;
-use crate::{diag, log_at, machine};
+use crate::{diag, log_at, machine, steps};
+use wii_runtime::clock;
 use wii_runtime::cpu::MSR_EE;
 use wii_runtime::{Cpu, Mem};
 use std::cell::{Cell, RefCell};
@@ -270,7 +271,7 @@ pub fn poll(cpu: &mut Cpu) {
 /// The scheduler's idle loop: nothing is runnable, so block until an interrupt arrives.
 pub fn idle(cpu: &mut Cpu) {
     let idle = wii_perf::idle_begin();
-    machine().irq.wait(Duration::from_millis(100));
+    if clock::is_stepped() { steps::until_interrupted(machine()) } else { machine().irq.wait(Duration::from_millis(100)) }
     wii_perf::idle_end(idle);
     poll(cpu);
 }

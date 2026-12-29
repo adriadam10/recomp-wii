@@ -64,7 +64,11 @@ fn local_offset() -> i64 {
 
 /// The time where the player is, in seconds since the console's clock began (2000-01-01): the
 /// date and time the game gives a save, and shows on its file select.
+/// (A run by steps has a date of its own.)
 pub(crate) fn console_seconds() -> u32 {
+    if let Some(date) = crate::steps::date() {
+        return date + (wii_runtime::clock::now() / 1_000_000_000) as u32;
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(CLOCK_EPOCH);
     now.saturating_add_signed(local_offset()).saturating_sub(CLOCK_EPOCH) as u32
 }

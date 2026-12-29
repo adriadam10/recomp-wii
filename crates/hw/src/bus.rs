@@ -556,6 +556,8 @@ fn canonical(addr: u32) -> u32 {
 
 impl Hardware for Machine {
     fn read(&self, addr: u32, size: u32) -> u32 {
+        // (Before any of the parts below is taken: what comes due takes them too.)
+        clock::taken();
         let phys = canonical(addr);
         let value = match phys {
             // Frame buffer peeks (GXPeekARGB/GXPeekZ): the pixel's column in bits 2 to 11 and its
