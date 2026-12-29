@@ -131,8 +131,8 @@ enum Doing {
     /// The pictures drawn before what is asked of the next ones (what they are made with may be of the ones before), if it
     /// is not asked yet, and since which.
     Look(Option<Ask>, u64, u32),
-    /// The same, for the file a picture's commands are written to: it is over once the file is whole.
-    Frame(Option<PathBuf>, u64, u32),
+    /// The same, for the file a picture's commands are written to, and whether it is asked for already: it is over once the file is whole.
+    Frame(PathBuf, bool, u64, u32),
 }
 
 /// What is asked of a picture.
@@ -150,9 +150,12 @@ static DRAWN: AtomicBool = AtomicBool::new(true);
 /// Whether all are, somebody looking or not (`drawing on`).
 static ALL_DRAWN: AtomicBool = AtomicBool::new(false);
 
+/// Whether the game goes at the console's speed for somebody who looks at it (`free`), and so all of them are too.
+static FREE: AtomicBool = AtomicBool::new(false);
+
 /// Draws the pictures from now on, or not, unless all are.
 fn draw(drawn: bool) {
-    let drawn = drawn || ALL_DRAWN.load(Ordering::Relaxed);
+    let drawn = drawn || ALL_DRAWN.load(Ordering::Relaxed) || FREE.load(Ordering::Relaxed);
     DRAWN.store(drawn, Ordering::Relaxed);
     wii_hw::set_unseen(!drawn);
 }
@@ -268,15 +271,22 @@ impl Doing {
                 draw(!looked);
                 looked
             }
-            Doing::Frame(path, since, left) => {
+            Doing::Frame(path, asked, since, left) => {
+                use wii_hw::gx::record;
+                let end = if over(left) {
+                    record::withdraw();
+                    Some(Err("the game shows no picture".into()))
+                } else {
+                    record::written(path).filter(|_| *asked)
+                };
                 // (Drawn meanwhile: what a picture nobody sees reads is not gone through, and the file would lack it.)
-                let end = if over(left) { Some(Err("the game shows no picture".into())) } else { wii_hw::gx::record::written() };
                 draw(end.is_none());
                 if let Some(end) = end {
                     return end.map(|()| true);
                 }
-                if path.is_some() && (game.picture)() > *since + BEFORE_LOOK {
-                    path.take().into_iter().for_each(wii_hw::gx::record::ask);
+                if !*asked && (game.picture)() > *since + BEFORE_LOOK {
+                    record::ask(path.clone());
+                    *asked = true;
                 }
                 false
             }
@@ -313,6 +323,7 @@ impl Orders {
                     step::take_over();
                 }
                 if self.free.take().is_some() {
+                    FREE.store(false, Ordering::Relaxed);
                     draw(false);
                 }
                 step.play(false);
@@ -361,7 +372,7 @@ impl Orders {
             Order::Keep(Some(what)) => self.kept.push(what),
             Order::Keep(None) => self.kept.clear(),
             Order::Shot(path) => return Ok(Some(Doing::Look(Some(Ask::Shot(path)), (self.game.picture)(), MOST_SHOT))),
-            Order::Frame(path) => return Ok(Some(Doing::Frame(Some(path), (self.game.picture)(), MOST_SHOT))),
+            Order::Frame(path) => return Ok(Some(Doing::Frame(path, false, (self.game.picture)(), MOST_SHOT))),
             Order::PlayFrame(file, picture) => {
                 let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
                 let recording = wii_hw::gx::record::Recording::load(&bytes).ok_or("not a recorded frame")?;
@@ -398,6 +409,7 @@ impl Orders {
             }
             Order::Free => {
                 self.let_play();
+                FREE.store(true, Ordering::Relaxed);
                 draw(true);
                 self.free = Some(Instant::now());
             }

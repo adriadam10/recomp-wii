@@ -190,8 +190,8 @@ impl Recording {
 /// Where the next whole frame is written, for a test run that asks for one ([`ask`]).
 static ASKED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// What became of the frame asked for: `None` until its file is written, or could not be.
-static WRITTEN: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+/// The last file asked for that was written, or could not be.
+static WRITTEN: Mutex<Option<(PathBuf, Result<(), String>)>> = Mutex::new(None);
 
 /// The next whole frame is written to `file`.
 pub fn ask(file: PathBuf) {
@@ -199,9 +199,14 @@ pub fn ask(file: PathBuf) {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
 }
 
-/// Whether the frame [asked for](ask) is in its file, told once; `None` while it is not.
-pub fn written() -> Option<Result<(), String>> {
-    WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).take()
+/// The frame asked for is wanted no more, if it has not begun.
+pub fn withdraw() {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Whether the frame [asked for](ask) as `file` is in it, told once; `None` while it is not.
+pub fn written(file: &std::path::Path) -> Option<Result<(), String>> {
+    WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(of, _)| of == file).map(|(_, how)| how)
 }
 
 #[derive(Default)]
@@ -242,7 +247,7 @@ impl Recorder {
             let _ = file.parent().map(std::fs::create_dir_all);
             let done = std::fs::write(&file, recording.save());
             if asked {
-                *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(done.as_ref().map(|()| ()).map_err(ToString::to_string));
+                *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((file.clone(), done.as_ref().map(|()| ()).map_err(ToString::to_string)));
             }
             match done {
                 Ok(()) => eprintln!("[gx] frame {number} recorded: {} bytes of commands, {} pieces of memory", recording.commands.len(), recording.updates.len()),
@@ -255,6 +260,22 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_asked_for_is_told_by_its_own_file() {
+        let [a, b] = ["a", "b"].map(|name| std::env::temp_dir().join(format!("wii-record-{}-{name}.dff", std::process::id())));
+        ask(a.clone());
+        let mut recorder = Recorder::asked().unwrap();
+        assert!(recorder.wants(1));
+        recorder.now = Some((1, Recording::new(&[0; 256], &[0; 256], &[0; 0x1058], &[])));
+        // (Whoever asked for it gave up, and another is asked for before it ends.)
+        ask(b.clone());
+        recorder.finish();
+        assert_eq!((written(&b), written(&a), written(&a)), (None, Some(Ok(())), None));
+        withdraw();
+        assert!(Recorder::asked().is_none());
+        std::fs::remove_file(a).unwrap();
+    }
 
     #[test]
     fn a_recording_reads_back_as_it_was() {

@@ -23,11 +23,18 @@ program() {
     PROGRAM=$(realpath "$PROGRAM"); export PROGRAM
 }
 fetch_dolphin() {
-    [ ! -x "$place/usr/bin/dolphin-emu" ] || return 0
-    local new package; new=$(mktemp -d "$root/scratchpad/dolphin.XXXX")
-    (cd "$new" && pacman -Sp --nodeps --nodeps dolphin-emu enet sfml libspng miniupnpc | xargs -P5 -n1 curl -sSfLO)
-    for package in "$new"/*.zst; do bsdtar -xf "$package" -C "$new" usr; done
-    mkdir -p "$place"; mv "$new/usr" "$place/"; rm -r "$new"
+    local new package lock
+    mkdir -p "$place"; exec {lock}> "$place/lock"; flock "$lock"  # (several frames at once want it the first time)
+    if [ ! -x "$place/usr/bin/dolphin-emu" ]; then
+        new=$(mktemp -d "$root/scratchpad/dolphin.XXXX")
+        (cd "$new" && pacman -Sp --nodeps --nodeps dolphin-emu enet sfml libspng miniupnpc | sed 'p; s/$/.sig/' | xargs -P5 -n1 curl -sSfLO)
+        for package in "$new"/*.zst; do
+            pacman-key --verify "$package.sig" "$package" > /dev/null 2>&1 || { echo "the signature of $(basename "$package") is not good" >&2; rm -r "$new"; exit 1; }
+            bsdtar -xf "$package" -C "$new" usr
+        done
+        mv "$new/usr" "$place/"; rm -r "$new"
+    fi
+    exec {lock}>&-
 }
 
 case ${1:-} in
@@ -59,16 +66,17 @@ ours)
     echo "$out" ;;
 one)  # (compare's own)
     n=$2 a=$frames/$2-port.png b=$frames/$2-dolphin.png
-    [ -e "$b" ] || "$me" dolphin "$frames/$n.dff" "$b" > /dev/null 2>&1 || { echo "9 9 $n: nothing of Dolphin's"; exit; }
+    [ "$b" -nt "$frames/$n.dff" ] || "$me" dolphin "$frames/$n.dff" "$b" > /dev/null 2>&1 || { echo "9 9 $n: nothing of Dolphin's"; exit; }
     [ -n "${DRAWN:-}" ] || rm -f "$a"
     [ -e "$a" ] || "$me" ours "$frames/$n.dff" "$a" > /dev/null 2>&1 || { echo "9 9 $n: nothing of ours"; exit; }
     rm -rf "$frames/$n-port.draws"; size=$(magick identify -format '%wx%h!' "$a")
     # (Blurred: one draws the edges softer than the other.)
     diff=$(magick "$b" -resize "$size" -blur 0x3 \( "$a" -blur 0x3 \) -metric MAE -compare -format '%[distortion]' info: 2> /dev/null)
-    magick "$b" -resize "$size" -blur 0x3 \( "$a" -blur 0x3 \) -compose difference -composite -evaluate multiply 4 "$frames/$n-d.png"
+    magick "$b" -resize "$size" -blur 0x3 \( "$a" -blur 0x3 \) -compose difference -composite -depth 16 "$frames/$n-d.png"
     # The worst of its 40x24 squares, and where: a small fault does not show in the mean of the whole picture.
     peak=$(magick "$frames/$n-d.png" -colorspace Gray -scale '40x24!' -depth 16 txt:- |
-        awk -F'[,: ()]+' 'NR>1 && $3+0>m {m=$3+0; x=$1; y=$2} END {printf "%.3f %d,%d", m/65535/4, x*32, y*30}')
+        awk -F'[,: ()]+' 'NR>1 && $3+0>m {m=$3+0; x=$1; y=$2} END {printf "%.3f %d,%d", m/65535, x*32, y*30}')
+    magick "$frames/$n-d.png" -evaluate multiply 4 "$frames/$n-d.png"  # (to be seen)
     montage -label "$n ours" "$a" -label Dolphin "$b" -label "differs $diff, most $peak" "$frames/$n-d.png" -resize '640x380!' -tile 3x -geometry +2+2 "$frames/$n.jpg"
     rm "$frames/$n-d.png"; echo "${peak% *} $diff $n ${peak#* }" ;;
 compare)
