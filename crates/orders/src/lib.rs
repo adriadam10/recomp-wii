@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 use wii_hw::gx::frame::{Command, Frame};
-use wii_runtime::Mem;
+use wii_runtime::{Mem, clock};
 
 /// Fields that buttons are held for, if the order does not say, and that pass before the next order.
 pub const MOMENT: u32 = 9;
@@ -71,6 +71,8 @@ const MOST_OWN: u32 = 60 * 60;
 /// `where` tells no more objects of a class than these.
 const MOST_PLACES: usize = 16;
 const FIELD: Duration = Duration::from_nanos(16_683_350);
+/// How often it is looked at whether the game is held still.
+const LOOK_HELD: Duration = Duration::from_millis(5);
 /// The console's date in these runs, in seconds since 2000: 1 January 2009.
 pub const DATE: u32 = 284_083_200;
 
@@ -390,6 +392,11 @@ impl Orders {
             draw(false);
         }
         if let Some(due) = &mut self.free {
+            // (The pause menu holds the clock. Not so by orders: a hidden run has no focus, and is not to stop for it.)
+            while clock::is_held() {
+                std::thread::sleep(LOOK_HELD);
+                *due = Instant::now();
+            }
             let now = Instant::now();
             std::thread::sleep(due.saturating_duration_since(now));
             *due = now.max(*due + FIELD);
