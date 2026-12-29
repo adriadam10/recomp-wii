@@ -1107,7 +1107,8 @@ mod tests {
         lock.try_lock().unwrap();
         assert!(uninstall(&dir, true).unwrap_err().contains("at work"));
         assert!(crate::is_complete(&pack), "nothing was changed");
-        drop(lock);
+        // (Not only dropped: the program another test starts has the file open too, until it is running.)
+        lock.unlock().unwrap();
         assert!(uninstall(&dir, false).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
