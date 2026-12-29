@@ -21,9 +21,7 @@
 //! - `hold B`: that is held from then on, whatever is done meanwhile (`shake`, a `shot`...), until another `hold`, or `hold off`.
 //! - `second` and any of those but typing (`second A 60`, `second 0.5/0.7`, `second hold B`): the same with a second player's
 //!   remote, connected from the first of them until `second gone`. `shaking on`, `shaking off`: the remote is shaken all along.
-//! - `shot PATH`: a picture of the game, as a PNG. `draws FOLDER`: what it is drawn with (draws.rs). `frame PATH`: the graphics
-//!   commands of a picture and the memory they read, as a FIFO log (.dff) that Dolphin plays, to see how it draws the same;
-//!   `play FILE PATH`: such a frame drawn by the renderer, as a PNG, in a second. What it reads is written over the game's memory.
+//! - `shot PATH`: a picture of the game, as a PNG. `draws FOLDER`: what it is drawn with (draws.rs).
 //! - `peek 806A27D8 16`: so many bytes of the console's memory, in hexadecimal; `poke 806A27D8 00FF`: writes those. An
 //!   address may be `*810056C0+24`: 24 bytes into what the pointer at 810056C0 points to.
 //! - `keep 806A27D8 00FF`: writes those at each field from then on, for what the game sets and reads within a few of them;
@@ -55,7 +53,6 @@ pub use recording::through;
 pub use scene::program_ends_at;
 use step::Step;
 use std::hash::Hasher;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -162,33 +159,10 @@ impl Pictures {
     /// What is drawn of `frame`: nothing, if nobody looks at it.
     pub fn through(&mut self, frame: &mut Frame) {
         self.0.frame(frame);
-        leave_out(frame);
         if !DRAWN.load(Ordering::Relaxed) && !frame.commands.iter().any(|c| matches!(c, Command::ReadCopy(_))) {
             // (Its textures are kept: a later picture has them for made. And what the game reads back is drawn for it.)
             frame.commands.clear();
         }
-    }
-}
-
-/// `WII_LEAVE_OUT=264,270-300`: those draws of each picture are not made, by the numbers `draws` gives them, to find the one that
-/// draws what is wrong.
-fn leave_out(frame: &mut Frame) {
-    static OUT: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
-    let out = OUT.get_or_init(|| {
-        let text = std::env::var("WII_LEAVE_OUT").unwrap_or_default();
-        let range = |part: &str| {
-            let (from, to) = part.split_once('-').unwrap_or((part, part));
-            Some((from.trim().parse().ok()?, to.trim().parse().ok()?))
-        };
-        text.split(',').filter_map(range).collect()
-    });
-    let mut number = 0;
-    if !out.is_empty() {
-        frame.commands.retain(|command| {
-            let Command::Draw(_) = command else { return true };
-            number += 1;
-            !out.iter().any(|&(from, to)| (from..=to).contains(&(number - 1)))
-        });
     }
 }
 
@@ -345,23 +319,6 @@ impl Orders {
             Order::Keep(Some(what)) => self.kept.push(what),
             Order::Keep(None) => self.kept.clear(),
             Order::Shot(path) => return Ok(Some(Doing::Look(Some(Ask::Shot(path)), (self.game.picture)(), MOST_SHOT))),
-            Order::Frame(path) => {
-                wii_hw::gx::record::ask(path);
-                return Ok(Some(Doing::Run(4)));
-            }
-            Order::PlayFrame(file, picture) => {
-                let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-                let recording = wii_hw::gx::record::Recording::load(&bytes).ok_or("not a recorded frame")?;
-                draw(true);
-                // (Three times: what the frame reads of the one before, a copy it makes later, is there from the second on.)
-                for n in 0..3 {
-                    if n == 2 {
-                        wii_render::shoot_picture(picture.clone(), (self.game.picture)() + 1);
-                    }
-                    wii_hw::play_recording(&recording);
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            }
             Order::Draws(folder) => return Ok(Some(Doing::Look(Some(Ask::Draws(folder)), (self.game.picture)(), MOST_SHOT))),
             Order::Memory(path) => std::fs::write(path, memory(mem).concat()).map_err(|e| e.to_string())?,
             Order::Sum => {
