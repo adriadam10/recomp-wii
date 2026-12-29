@@ -18,7 +18,7 @@ tex1_WxH[_m]_HASH[_PALETTE]_FORMAT.png. It is game data, and so is all that this
         texels to leave round its pieces: 2), and under it BUTTON X,Y [shape|round|itself], for the piece at that point, or BUTTON =X,Y,W,H
   buttons.py language LIST FOLDER OTHER OUT [HAND]    the same buttons in the textures of another language (OTHER). Those that a text beside them
         moved are said, and go in HAND: HASH BUTTON X Y W H to put one, HASH take BUTTON X Y to take one away
-  buttons.py named LIST FOLDER OUT                    the textures of LIST, each in the palette that shows its buttons best, by the name it has there
+  buttons.py named LIST FOLDER OUT                    the textures of LIST by the name each has there: with `$`, in the palette that shows its buttons best
   buttons.py diff OUT.png BEFORE AFTER...             pictures of the same names in several folders: only where they differ, side by side
 
 Then `cargo run -p wii-render --example buttons -- LIST NAMED OUT`, with the folder that `named` left, shows what becomes of each.
@@ -97,6 +97,22 @@ def write_list(file: str, found: dict[Key, dict[str, str]], spots: dict[Key, lis
     print(f"{file}: {len(spots)} textures, {sum(map(len, spots.values()))} buttons")
 
 
+def by_hand(key: Key, box: list[str], line: str) -> tuple[int, int, int, int]:
+    """A box written by hand, which has to be one that the port takes: 3 texels a side or more, and all of it on the texture."""
+    width, height = size(key)
+    if len(box) == 4 and all(number.isdigit() for number in box):
+        x, y, w, h = map(int, box)
+        if min(w, h) >= 3 and x + w <= width and y + h <= height:
+            return x, y, w, h
+    sys.exit(f"{key[1][:6]}: X,Y,W,H of 3 texels a side or more, on its {key[0]}: {line}")
+
+
+def detail(piece: np.ndarray) -> float:
+    """How much is drawn in what is solid of a piece: a flat colour has none, however bright."""
+    solid = piece[..., 3] > 110
+    return float(piece[..., :3][solid].std(axis=0).mean()) if solid.any() else 0.0
+
+
 def rgba(file: str) -> np.ndarray:
     return np.array(Image.open(file).convert("RGBA")).astype(float)
 
@@ -156,8 +172,7 @@ def zoom(args: argparse.Namespace) -> None:
 
         def shown(cut: Image.Image) -> float:
             texels = np.array(cut).astype(float)
-            solid = texels[..., 3] > 110
-            return (texels[..., :3][solid].std() if solid.any() else 0) - 300 * abs(solid.mean() - 0.45)
+            return detail(texels) - 300 * abs((texels[..., 3] > 110).mean() - 0.45)
 
         cuts = [Image.open(f).convert("RGBA").crop((x, y, x + w, y + h)) for f in found[begins(found, start)].values()]
         best, ground = max(cuts, key=shown), Image.new("RGB", (w, h), GROUND)
@@ -193,11 +208,11 @@ def boxes(args: argparse.Namespace) -> None:
             continue
         button, where, *more = words
         if where.startswith("="):
-            x, y, w, h = map(int, where[1:].split(","))
-            if min(x, y) < 0 or min(w, h) < 1 or x + w > size(key)[0] or y + h > size(key)[1]:
-                sys.exit(f"{key[1][:6]}: not on its {key[0]} texels: {line}")
+            x, y, w, h = by_hand(key, where[1:].split(","), line)
         else:
             px, py = map(int, where.split(","))
+            if not (0 <= px < size(key)[0] and 0 <= py < size(key)[1]):
+                sys.exit(f"{key[1][:6]}: not on its {key[0]}: {line}")
             piece = label[py, px]
             if piece == 0:
                 near = label[max(0, py - 12) : py + 13, max(0, px - 12) : px + 13]
@@ -270,16 +285,16 @@ def language(args: argparse.Namespace) -> None:
                 out.setdefault(key, []).extend(spots)
     for line in Path(args.hand).read_text().splitlines() if args.hand else []:
         if words := line.split("#")[0].split():
-            spots = out.setdefault(begins(theirs, words[0]), [])
-            if words[1] == "take":
+            spots = out.setdefault(key := begins(theirs, words[0]), [])
+            if words[1:2] == ["take"] and len(words) == 5 and words[3].isdigit() and words[4].isdigit():
                 left = [s for s in spots if s[:3] != (words[2], int(words[3]), int(words[4]))]
                 if len(left) == len(spots):
                     print(f"{args.hand}: nothing to take: {line}")
                 spots[:] = left
-            elif len(words) < 6 or not all(w.isdigit() for w in words[2:6]):
+            elif len(words) < 6 or words[1] == "take":
                 sys.exit(f"{args.hand}: neither HASH BUTTON X Y W H nor HASH take BUTTON X Y: {line}")
             else:
-                spots.append((words[1], *map(int, words[2:6]), *words[6:]))
+                spots.append((words[1], *by_hand(key, words[2:6], line), *words[6:]))
     write_list(args.out, theirs, out)
 
 
@@ -300,9 +315,7 @@ def named(args: argparse.Namespace) -> None:
             for _, *numbers in spots:
                 x, y, w, h = map(int, numbers[:4])
                 piece = texels[y : y + h, x : x + w]
-                solid = piece[..., 3] > 110
-                detail = piece[..., :3][solid].std(axis=0).mean() if solid.any() else 0  # (a flat colour has none, however bright)
-                total += min(detail, 70) - 150 * abs(solid.mean() - 0.75)
+                total += min(detail(piece), 70) - 150 * abs((piece[..., 3] > 110).mean() - 0.75)
             return total
 
         best = max(found[key].values(), key=shown) if palette == "$" else found[key][palette]
