@@ -9,6 +9,8 @@
 //! It goes as fast as the host can: nothing waits for a real 60th of a second.
 
 use crate::Machine;
+use crate::irq::Irq;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use wii_runtime::clock;
@@ -48,6 +50,28 @@ fn due(machine: &Machine) {
     while let Some((at, event)) = machine.timers.take(clock::now()) {
         machine.fire(event, at);
     }
+}
+
+/// Poll points one after another with the clock still, after which the game is waiting in a loop for what an interrupt will
+/// change (the Bluetooth stack does, with a delay that is an empty function): about 2 ms of the console's work.
+const MOST_POLLS: u32 = 1 << 18;
+static POLLS: AtomicU32 = AtomicU32::new(0);
+static POLLED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The game is at a poll point: whether it has an interrupt to take. After many of them the next event comes. (They are the
+/// game's own, so it comes at the same place in every run; and one guest thread runs at a time, so they are counted plainly.)
+pub(crate) fn polled(machine: &Machine) -> bool {
+    let now = clock::now();
+    let mut polls = POLLS.load(Ordering::Relaxed) + 1;
+    if POLLED_AT.load(Ordering::Relaxed) != now {
+        POLLED_AT.store(now, Ordering::Relaxed);
+        polls = 0;
+    } else if polls >= MOST_POLLS {
+        polls = 0;
+        until_interrupted(machine);
+    }
+    POLLS.store(polls, Ordering::Relaxed);
+    Irq::requested()
 }
 
 /// The game has nothing to do: goes on to the next event, and the next, until one interrupts it.

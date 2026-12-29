@@ -235,6 +235,9 @@ pub(crate) fn fail_at_next_poll(fault: bool) {
 /// Poll point with something pending: deliver interrupts if the guest has them enabled.
 pub fn poll(cpu: &mut Cpu) {
     let m = machine();
+    if clock::is_stepped() && !steps::polled(m) {
+        return;
+    }
     match FAIL.swap(0, std::sync::atomic::Ordering::Relaxed) {
         1 => panic!("WII_CRASH asked for a panic in the game's thread"),
         2 => {

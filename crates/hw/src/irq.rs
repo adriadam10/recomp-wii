@@ -4,7 +4,7 @@
 //! points, which check `poll_request` ([`shared`]); this module keeps that flag equal to "something is
 //! deliverable" and wakes a guest thread that is blocked in the scheduler's idle loop.
 
-use wii_runtime::shared;
+use wii_runtime::{clock, shared};
 use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -26,6 +26,9 @@ pub mod cause {
     /// Not an interrupt: reads as 1 while the reset button is released.
     pub const RESET_RELEASED: u32 = 1 << 16;
 }
+
+/// In `poll_request`, beside whether something is pending (1).
+const POLLS_COUNTED: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
@@ -60,7 +63,9 @@ impl Irq {
         let was_pending = state.deliverable() || state.attention;
         change(&mut state);
         let pending = state.deliverable() || state.attention;
-        shared().poll_request.store(pending as u32, Ordering::Relaxed);
+        // (By steps every poll point is counted: steps.rs, `polled`.)
+        let counted = if clock::is_stepped() { POLLS_COUNTED } else { 0 };
+        shared().poll_request.store(pending as u32 | counted, Ordering::Relaxed);
         // (While something is pending nobody waits: `wait` looks first.)
         if pending && !was_pending {
             self.wake.notify_all();
@@ -118,6 +123,11 @@ impl Irq {
     pub fn pending(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.deliverable() || state.attention
+    }
+
+    /// The same, at a poll point, where it is asked all the time.
+    pub fn requested() -> bool {
+        shared().poll_request.load(Ordering::Relaxed) & !POLLS_COUNTED != 0
     }
 
     /// Blocks until something is deliverable or the timeout passes.
