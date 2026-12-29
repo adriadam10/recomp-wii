@@ -3895,12 +3895,18 @@ impl PaceDumps {
 }
 
 /// Development aid: a picture asked for from outside (`shot PATH` on the game's control
-/// channel), written for the next game frame drawn, as a dumped frame is.
-static SHOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// channel), written for the next game frame drawn, as a dumped frame is, that is of this picture or a later one.
+static SHOT: std::sync::Mutex<Option<(PathBuf, u64)>> = std::sync::Mutex::new(None);
 
 /// Writes the next game frame drawn to `path` as a PNG, as `--dump-frames` writes one.
 pub fn shoot(path: PathBuf) {
-    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    shoot_picture(path, 0);
+}
+
+/// The same with the game's picture number `picture` ([`Frame::picture`]), or the first one drawn after it: the next to be drawn
+/// may be any of those on their way.
+pub fn shoot_picture(path: PathBuf, picture: u64) {
+    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, picture));
 }
 
 /// Development aid, `WII_DUMP_INPUT`: with an upscaler, a dumped frame is the picture it was
@@ -7168,7 +7174,7 @@ impl Renderer {
         // (Looked at, not taken: it is taken once written, so a frame that fails on the way
         // leaves it to the next.)
         // (With `WII_DUMP_SCREEN`, of a frame drawn again too: the pause menu over the held game.)
-        let shot = if matches!(pass, Pass::Game) && (first_time || self.dump_screen) { SHOT.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
+        let shot = if matches!(pass, Pass::Game) && (first_time || self.dump_screen) { SHOT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(_, picture)| frame.picture >= *picture).map(|(path, _)| path.clone()) } else { None };
         // A frame for the dump folder, and one read back at all (that, or a shot).
         let dump_wanted = (first_time || (self.eye_pass && matches!(pass, Pass::Preview)) || self.dump_as.is_some() || (show && self.shown_dumped.is_some()))
             && match pass {
@@ -8169,7 +8175,7 @@ impl Renderer {
                 }
                 // Done with, unless another was asked for meanwhile.
                 let mut asked = SHOT.lock().unwrap_or_else(|e| e.into_inner());
-                if asked.as_ref() == Some(path) {
+                if asked.as_ref().is_some_and(|(asked, _)| asked == path) {
                     *asked = None;
                 }
             }

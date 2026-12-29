@@ -7,7 +7,8 @@
 //!
 //! - What step.rs reads: `AB` (`A 60`: held for so many fields), `0.5/0.7`, `=Ann`, `shake`...
 //! - `run FIELDS`: the game goes on alone. `until CLASS`: until there is an object of a class with that in its name
-//!   (scene.rs), two minutes at most; `while CLASS`, until there is none.
+//!   (scene.rs), two minutes at most; `while CLASS`, until there is none. Here and below, a class is also whatever the game's
+//!   port knows by a name ([`Game::there`]): a module of its code, a keyboard on the screen.
 //! - `when 8100442C 172 < 5 240`: until the number (a float) 172 bytes into what the pointer at 8100442C points to is under
 //!   5, or over it with `>`, but 240 fields at most.
 //! - The game's own ones ([`Own`]): what is pressed is worked out from the game's memory, as long as there is something to
@@ -27,8 +28,9 @@
 //! - `real`: the real keyboard, mouse and gamepads play from then on, but still by steps: the game goes on only while an order
 //!   takes fields (`run`, `until`...), until one presses or points by itself. `controls`: what they hold now, as the game will
 //!   read it, and where they point. With both, a program outside can play a file of orders with real keys or a real gamepad.
-//! - `drawing on`, `drawing off`: every picture is drawn from then on, as fast as they go, to measure what drawing takes; or only
-//!   those that are looked at, as at first (and after a `shot`).
+//! - `drawing on`, `drawing off`: every picture is drawn from then on, as fast as they go, to measure what drawing takes, or for a
+//!   game that draws something once and keeps it as a texture (a text), which a `shot` would show empty; or only those that are
+//!   looked at, as at first.
 //! - `free`: they play at the console's speed, and pictures are drawn. `exit`: the game ends.
 //! - `record PATH`: what the players do from then on is kept there (recording.rs), until `record off`; `replay PATH`: it is done
 //!   again, from the same place of the game, to its end. `free` and `record`, and a person's match can be tried as often as one likes.
@@ -92,6 +94,16 @@ pub struct Game {
     /// The buttons it takes a remote's stick for, if it does.
     pub stick: fn([f32; 2]) -> u32,
     pub own: &'static [(&'static str, Own)],
+    /// Whether something the port knows by this name is there now, for what the executable has no class of (the modules of its
+    /// code that are loaded). `|_| false`, if there is nothing to tell.
+    pub there: fn(&str) -> bool,
+}
+
+impl Game {
+    /// Whether `name` is there: for the port, or as part of the name of a class that has an object.
+    fn has(&self, mem: Mem, name: &str) -> bool {
+        (self.there)(name) || scene::is_alive(mem, name)
+    }
 }
 
 /// An order that takes some fields.
@@ -122,8 +134,12 @@ const BEFORE_LOOK: u64 = 4;
 /// Whether pictures are drawn: only those somebody looks at, as the rest would make the run wait for the graphics card.
 static DRAWN: AtomicBool = AtomicBool::new(true);
 
-/// Draws the pictures from now on, or not.
+/// Whether all are, somebody looking or not (`drawing on`).
+static ALL_DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// Draws the pictures from now on, or not, unless all are.
 fn draw(drawn: bool) {
+    let drawn = drawn || ALL_DRAWN.load(Ordering::Relaxed);
     DRAWN.store(drawn, Ordering::Relaxed);
     wii_hw::set_unseen(!drawn);
 }
@@ -145,7 +161,7 @@ impl Pictures {
 
 impl Doing {
     /// One field of it: whether it is done.
-    fn field(&mut self, mem: Mem, picture: u64) -> Result<bool, String> {
+    fn field(&mut self, mem: Mem, game: &Game) -> Result<bool, String> {
         /// Counts one, and whether there was none left.
         fn over(left: &mut u32) -> bool {
             *left = left.wrapping_sub(1);
@@ -198,22 +214,23 @@ impl Doing {
                 false
             }
             Doing::Until(class, there, left) => {
-                if left.is_multiple_of(LOOK_EVERY) && scene::is_alive(mem, class) == *there {
+                if left.is_multiple_of(LOOK_EVERY) && game.has(mem, class) == *there {
                     return Ok(true);
                 }
                 if over(left) {
-                    return Err(format!("{} object of a class {class} in {MOST_WAIT} fields", if *there { "no" } else { "still an" }));
+                    return Err(format!("{} {class} in {MOST_WAIT} fields", if *there { "no" } else { "still a" }));
                 }
                 false
             }
             Doing::Look(ask, since, left) => {
+                let picture = (game.picture)();
                 if over(left) {
                     return Err("the game shows no picture".into());
                 }
                 if ask.is_some() && picture > *since + BEFORE_LOOK {
                     *since = picture;
                     match ask.take() {
-                        Some(Ask::Shot(path)) => wii_render::shoot(path),
+                        Some(Ask::Shot(path)) => wii_render::shoot_picture(path, picture + 1),
                         Some(Ask::Draws(folder)) => draws::ask(folder),
                         None => {}
                     }
@@ -271,7 +288,10 @@ impl Orders {
             }
             Order::SecondGone => wii_input::leave_second(),
             Order::Shaking(on) => self.shaking = on,
-            Order::Drawing(on) => draw(on),
+            Order::Drawing(on) => {
+                ALL_DRAWN.store(on, Ordering::Relaxed);
+                draw(on);
+            }
             Order::Run(fields) => return Ok(Some(Doing::Run(fields))),
             Order::Loop(class, there, orders) => self.looped = Some((class, there, orders, 0)),
             Order::When(number, fields) => return Ok(Some(Doing::When(number, fields))),
@@ -282,6 +302,9 @@ impl Orders {
             },
             Order::Until(class, there) => return Ok(Some(Doing::Until(class, there, MOST_WAIT))),
             Order::Where(part) => {
+                if (self.game.there)(&part) {
+                    eprintln!("ctl: alive {part}, by the port");
+                }
                 for (class, objects) in scene::alive(mem, &part) {
                     let places: Vec<_> = objects.iter().take(MOST_PLACES).map(|address| format!("{address:08X}")).collect();
                     eprintln!("ctl: alive {class} {} at {}", objects.len(), places.join(" "));
@@ -342,7 +365,7 @@ impl Orders {
     fn next(&mut self) -> Option<String> {
         if let Some((class, there, orders, done)) = &mut self.looped {
             let at = *done % orders.len();
-            if at != 0 || scene::is_alive(self.mem, class) == *there {
+            if at != 0 || self.game.has(self.mem, class) == *there {
                 *done += 1;
                 return Some(orders[at].clone());
             }
@@ -381,7 +404,7 @@ impl Orders {
         }
         loop {
             if let Some((line, doing)) = &mut self.doing {
-                match doing.field(self.mem, (self.game.picture)()) {
+                match doing.field(self.mem, &self.game) {
                     Ok(false) => return,
                     Ok(true) => eprintln!("ctl: done {line} (field {number})"),
                     Err(e) => eprintln!("ctl: failed {line} (field {number}): {e}"),
@@ -437,6 +460,15 @@ mod tests {
     use super::*;
     use wii_input::button;
 
+    const GAME: Game = Game { picture: || 0, stick: |_| 0, own: &[], there: |name| name == "TITLE" };
+
+    #[test]
+    fn what_the_port_knows_is_waited_for_as_a_class_is() {
+        let mem = Mem::new();
+        let waits = |name: &str, there| Doing::Until(name.into(), there, LOOK_EVERY).field(mem, &GAME);
+        assert_eq!((waits("TITLE", true), waits("TITLE", false), waits("MENU", true), waits("MENU", false)), (Ok(true), Ok(false), Ok(false), Ok(true)));
+    }
+
     #[test]
     fn a_number_is_waited_for_but_not_for_ever() {
         let mem = Mem::new();
@@ -444,7 +476,7 @@ mod tests {
         mem.w32(0x8100_0104, 18.6f32.to_bits());
         let waits = |limit| {
             let mut doing = Doing::When(Number { pointer: 0x8100_0000, offset: 4, under: true, limit }, 3);
-            std::iter::from_fn(|| (!doing.field(mem, 0).unwrap()).then_some(())).count()
+            std::iter::from_fn(|| (!doing.field(mem, &GAME).unwrap()).then_some(())).count()
         };
         assert_eq!((waits(20.0), waits(5.0)), (0, 3));
     }
@@ -453,7 +485,7 @@ mod tests {
     fn a_button_is_held_for_its_fields_and_let_go_before_the_next_order() {
         let mem = Mem::new();
         let mut doing = Doing::Play(Step::Press(button::A), 3, 2);
-        let fields = std::iter::from_fn(|| (!doing.field(mem, 0).unwrap()).then_some(())).count();
+        let fields = std::iter::from_fn(|| (!doing.field(mem, &GAME).unwrap()).then_some(())).count();
         assert_eq!(fields, 5);
     }
 }

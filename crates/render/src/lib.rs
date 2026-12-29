@@ -51,7 +51,7 @@ mod watch;
 pub use watch::drawing_now;
 mod window;
 
-pub use renderer::{Dump, PathTracing, Settings, shoot};
+pub use renderer::{Dump, PathTracing, Settings, shoot, shoot_picture};
 use wii_gx::FrameSink;
 
 /// The renderer's settings as the game starts with them when nothing else is said: for what the
