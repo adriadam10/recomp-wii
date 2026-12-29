@@ -7,7 +7,8 @@
 #   frames.sh dolphin FILE.dff OUT.png   one frame drawn by Dolphin, hidden. BACKEND="Software Renderer" SECS=20: its slow and exact one, to settle who is right
 #   frames.sh ours FILE.dff OUT.png      the same by the port, hidden and without playing (the aids of crates/render, WII_..., can be set)
 #   frames.sh compare [NAME...]          the frames of FRAMES whose names begin so, or all, drawn by us now and compared, worst first: how much its worst square
-#                                        differs (0-1; under 0.05 nothing is seen), the mean, and where. Those of Dolphin are made if missing. DRAWN=1: with our pictures as they are
+#                                        differs (0-1; under 0.05 nothing is seen), the mean, and where. Those of Dolphin are made if missing. DRAWN=1: with our pictures as they are.
+#                                        And those that are not as they were the last time each was compared, better or worse: what a fix has done, to all of them
 #   frames.sh zoom NAME X,Y [SIZE]       a piece of both, larger, at the place `compare` says (of 1280x720)
 #   frames.sh who NAME X,Y               which draws paint that point, in order, with the colour each leaves (about 20 s)
 # FRAMES (scratchpad/frames): NAME.dff, NAME-dolphin.png, NAME-port.png, NAME.jpg with both and what differs, NAME.draws.txt, result.txt.
@@ -16,7 +17,7 @@
 set -euo pipefail
 me=$(realpath "$0") root=$PWD
 frames=$(realpath -m "${FRAMES:-scratchpad/frames}") place=$root/scratchpad/dolphin
-usage() { sed -n '2,19p' "$me"; exit 2; }
+usage() { sed -n '2,20p' "$me"; exit 2; }
 program() {
     PROGRAM=${PROGRAM:-$(find target/release -maxdepth 1 -name '*-game' -type f -printf '%T@ %p\n' 2> /dev/null | sort -rn | head -n 1 | cut -d' ' -f2)}
     [ -x "$PROGRAM" ] || { echo "no program of the port in $root: build it, or say PROGRAM=" >&2; exit 1; }
@@ -87,7 +88,12 @@ compare)
     for name in "${names[@]}"; do [ "$frames/$name-dolphin.png" -nt "$frames/$name.dff" ] || { fetch_dolphin; break; }; done
     new=$(mktemp "$frames/result.XXXX"); trap 'rm -f "$new"' EXIT
     printf '%s\n' "${names[@]}" | xargs -P 4 -I{} "$me" one {} > "$new"
-    sort -rg "$new" > "$frames/result.txt"; head -n 40 "$frames/result.txt" ;;
+    sort -rg "$new" | head -n 40
+    # The frames not asked for keep what they had (lines: worst, mean, name, place), and those that have moved are said.
+    all=$frames/result.txt; touch "$all"
+    awk 'NR == FNR {worst[$3] = $1; mean[$3] = $2; next}
+        $3 in worst {far = $1 - worst[$3]; if (far > 0.002 || far < -0.002 || ($2 - mean[$3]) ^ 2 > 1e-7) print (far + ($2 - mean[$3]) > 0 ? "worse " : "better"), $3, worst[$3], "->", $1, "(mean", mean[$3], "->", $2 ")"}' "$all" "$new" | sort
+    awk 'NR == FNR {seen[$3] = 1; print; next} !($3 in seen)' "$new" "$all" | sort -rg > "$new.all"; mv "$new.all" "$all" ;;
 zoom)
     [ $# -ge 3 ] || usage
     s=${4:-160}; IFS=, read -r x y <<< "$3"; x=$((x + 16 - s / 2)) y=$((y + 15 - s / 2)); ((x >= 0)) || x=0; ((y >= 0)) || y=0
