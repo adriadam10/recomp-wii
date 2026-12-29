@@ -1148,6 +1148,10 @@ impl CommandStream {
         };
         let binding = |id| TextureBinding { id, sampler: sampler::pack(mode0, mode1) };
         if let Some(id) = self.copied_texture(address, fmt, width, height, data) {
+            // A frame written to a file begins without the pictures made before it: what it reads of one goes with it.
+            if self.recording().is_some_and(|r| !r.copied.contains(&address)) && self.write_back(address, mem) {
+                self.note(Read::Texture, address, mem.bytes(address, size).unwrap_or_default());
+            }
             return binding(id);
         }
         // Not a copy as it was made: if it reads a copy's memory all the same, the copy is
@@ -1783,6 +1787,9 @@ impl CommandStream {
             !overlaps
         });
         self.bound = None;
+        if let Some(recording) = self.recording() {
+            recording.copied.insert(address);
+        }
         let Some(texture_format) = texture_format else {
             return;
         };
@@ -2413,6 +2420,37 @@ mod tests {
         assert_eq!(frames[1].uploads[0].rgba[..4], [0x90, 0x90, 0x90, 0x40]);
         assert!(matches!(&frames[2].commands[0], Command::CopyToTexture(again) if again.id == c.id));
         assert_eq!(bound(&frames[3], 1), bound(&frames[1], 1));
+    }
+
+    /// A shadow made once and drawn with for the whole of an event: a frame of it alone had none, and its ground was dark.
+    #[test]
+    fn a_frame_written_to_a_file_takes_the_pictures_made_before_it_and_not_its_own() {
+        let mem = Mem::new();
+        let mut gx = CommandStream::new();
+        let frames = collect_answering(&mut gx, [0x90, 0x90, 0x90, 0x40]);
+        let mut markers = Vec::new();
+        let address = 0x0010_0000;
+        const RA8: u32 = 3 << 4;
+        let made = copy(address, 8, 4, RA8);
+        let drawn = textured_triangle(address, texture::format::IA8, 8, 4);
+        gx.write(&[made.clone(), show()].concat(), mem, &mut markers);
+        let mut recorder = Recorder::default();
+        recorder.now = Some((1, Recording::new(&gx.bp, &gx.cp, &gx.xf, &gx.tmem)));
+        gx.recorder = Some(Box::new(recorder));
+        gx.write(&drawn, mem, &mut markers);
+        let textures = |gx: &CommandStream| -> Vec<Vec<u8>> {
+            let (_, recording) = gx.recorder.as_ref().unwrap().now.as_ref().unwrap();
+            recording.updates.iter().filter(|u| u.kind == Read::Texture as u8).map(|u| u.data.clone()).collect()
+        };
+        assert_eq!(textures(&gx), [[0x40, 0x90].repeat(32)]);
+        gx.write(&[made, drawn].concat(), mem, &mut markers);
+        assert_eq!(textures(&gx).len(), 1);
+        gx.recorder = None;
+        gx.write(&show(), mem, &mut markers);
+        // What is drawn while it is written is still the renderer's own copy.
+        let frames = frames.lock().unwrap();
+        let bound: Vec<u64> = frames.iter().flat_map(|f| &f.commands).filter_map(|c| if let Command::Draw(d) = c { Some(d.textures[0].id) } else { None }).collect();
+        assert!(bound.len() == 2 && bound.iter().all(|id| id & COPY_ID != 0));
     }
 
     #[test]

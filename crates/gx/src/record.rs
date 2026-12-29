@@ -11,6 +11,7 @@
 //! dumps have them) writes `<folder>/<n>.dff`.
 
 use crate::hash::{FastMap, hash_block};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -58,6 +59,8 @@ pub struct Recording {
     pub tmem: Vec<u8>,
     pub commands: Vec<u8>,
     pub updates: Vec<Update>,
+    /// Where the frame has copied its own pictures to so far.
+    pub copied: HashSet<u32>,
     /// What each piece held when it was last noted.
     seen: FastMap<u32, u64>,
 }
@@ -177,6 +180,7 @@ impl Recording {
             tmem: file.get(tmem..tmem + tmem_len)?.to_vec(),
             commands: file.get(at..at + len)?.to_vec(),
             updates,
+            copied: HashSet::new(),
             seen: FastMap::default(),
         })
     }

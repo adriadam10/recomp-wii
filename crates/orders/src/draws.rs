@@ -102,6 +102,33 @@ fn describe_coordinates(out: &mut String, frame: &Frame, draw: &Draw, bp: &[u32]
     let _ = write!(out, "\n   texture modes {:06x?}", (0..4).map(|i| bp[0x80 + i]).collect::<Vec<_>>());
 }
 
+/// The two channels' colours (XF 0x0A-0x0D: the light all round, then the surface's own) and how each is lit (0x0E-0x11), the lights
+/// they take, and which ways the corners face, as the game gives them.
+fn describe_light(out: &mut String, frame: &Frame, draw: &Draw) {
+    let xf = &frame.consts[draw.blocks.xf_regs as usize..][..0x58];
+    let _ = write!(out, "\n   channels {} colours {:08x?} lit {:04x?}", xf[0x09], &xf[0x0A..0x0E], &xf[0x0E..0x12]);
+    let lit = xf[0x0E..0x12].iter().filter(|&c| c & 2 != 0).fold(0, |all, c| all | (c >> 2 & 15) | (c >> 11 & 15) << 4);
+    for light in (0..8).filter(|n| lit >> n & 1 != 0) {
+        let words = &frame.consts[draw.blocks.lights as usize + 16 * light..][..16];
+        let _ = write!(out, "\n   light {light}: {:08x} fades {:?} at {:?} towards {:?}", words[3], floats(&words[4..10]), floats(&words[10..13]), floats(&words[13..16]));
+    }
+    if draw.geometry == 0 {
+        let mut ways: Vec<[f32; 3]> = Vec::new();
+        for &vertex in &frame.indices[draw.first_index as usize..(draw.first_index + draw.index_count) as usize] {
+            let start = vertex as usize * VERTEX_SIZE + 12;
+            let way: [f32; 3] = std::array::from_fn(|n| f32::from_ne_bytes(frame.vertices[start + 4 * n..start + 4 * n + 4].try_into().unwrap()));
+            if ways.len() < 12 && !ways.contains(&way) {
+                ways.push(way);
+            }
+        }
+        let _ = write!(out, "\n   first normal matrix {:?} facing {ways:?}", floats(&frame.consts[draw.blocks.normals as usize..][..9]));
+    }
+}
+
+fn floats(words: &[u32]) -> Vec<f32> {
+    words.iter().map(|&w| f32::from_bits(w)).collect()
+}
+
 fn describe(frame: &Frame, draw: &Draw) -> String {
     let mut out = format!("{:?} {} indices, state {:?}", draw.topology, draw.index_count, draw.state);
     if draw.geometry == 0 {
@@ -126,6 +153,7 @@ fn describe(frame: &Frame, draw: &Draw) -> String {
     for stage in 0..stages {
         let _ = write!(out, "\n   stage {stage}: colour {:06x} alpha {:06x} indirect {:06x}", bp[0xC0 + 2 * stage], bp[0xC1 + 2 * stage], bp[0x10 + stage]);
     }
+    describe_light(&mut out, frame, draw);
     describe_coordinates(&mut out, frame, draw, bp);
     let more = &frame.consts[draw.blocks.extra as usize..][..extra::SIZE];
     let _ = write!(out, "\n   constants' choice {:06x?}\n   colours {:?} constants {:?}", &bp[0xF6..0xFE], more[extra::COLORS..extra::KONST].iter().map(|&w| w as i32).collect::<Vec<_>>(), more[extra::KONST..extra::SIZE].iter().map(|&w| w as i32).collect::<Vec<_>>());
