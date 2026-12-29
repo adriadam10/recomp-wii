@@ -451,7 +451,7 @@ impl CommandStream {
     /// A picture was shown: the frame that was written to a file is whole, and the next may be
     /// one to write, from the registers as they are.
     fn turn_recording(&mut self) {
-        let Some(mut recorder) = self.recorder.take() else { return };
+        let Some(mut recorder) = self.recorder.take().or_else(Recorder::asked) else { return };
         recorder.finish();
         if recorder.wants(self.shown + 1) {
             let mut recording = Recording::new(&self.bp, &self.cp, &self.xf, &self.tmem);
@@ -867,7 +867,7 @@ impl CommandStream {
         let shown = self.shown;
         self.execute_now(cmd, mem, markers, top_level);
         // What a called list holds was recorded as it ran.
-        if self.recorder.is_some() && cmd[0] != op::CALL_LIST {
+        if cmd[0] != op::CALL_LIST {
             if let Some(recording) = self.recording() {
                 recording.command(cmd);
             }
@@ -885,6 +885,12 @@ impl CommandStream {
                 let (register, value) = (cmd[1] as usize, be32(&cmd[2..]));
                 if self.cp[register] != value {
                     self.cp[register] = value;
+                    // (The matrix indices are one for both: see `write_xf`.)
+                    match register {
+                        crate::vertex::cp::MATRIX_INDEX_A => self.xf[0x1018] = value,
+                        crate::vertex::cp::MATRIX_INDEX_B => self.xf[0x1019] = value,
+                        _ => {}
+                    }
                     // The descriptors and formats; array bases and strides are read as they are used.
                     if (crate::vertex::cp::MATRIX_INDEX_A..crate::vertex::cp::ARRAY_BASE).contains(&register) {
                         self.loaders = Default::default();
@@ -946,6 +952,15 @@ impl CommandStream {
                     first = first.min(base + i);
                     end = base + i + 1;
                 }
+            }
+        }
+        // Which matrices a vertex that names none goes through is told twice, here and to what loads the vertices, and a game may
+        // tell only here (the water of a pool in London 2012, drawn with the picture under it, went through the matrix of the draw
+        // before): the vertices are given the last one told.
+        for (told, index) in [(0x1018, crate::vertex::cp::MATRIX_INDEX_A), (0x1019, crate::vertex::cp::MATRIX_INDEX_B)] {
+            if (base..base + count).contains(&told) && self.cp[index] != self.xf[told] {
+                self.cp[index] = self.xf[told];
+                self.loaders = Default::default();
             }
         }
         for (i, &(lo, hi)) in XF_BLOCKS.iter().enumerate() {
@@ -2044,6 +2059,27 @@ mod tests {
         let source = |f: &Frame| f.commands.iter().find_map(|c| if let Command::Draw(d) = c { Some(d.source) } else { None });
         assert_eq!(source(&frames[0]), Some(0x8000_4001));
         assert_eq!(source(&frames[1]), Some(0));
+    }
+
+    /// The matrices are told apart from the vertices' descriptors by the games that set both, but one may set only the first.
+    #[test]
+    fn a_vertex_goes_through_the_matrix_told_last_wherever_it_was_told() {
+        let mem = Mem::new();
+        let mut gx = CommandStream::new();
+        let frames = collect(&mut gx);
+        let load_xf = |value: u32| [vec![op::LOAD_XF, 0, 0, 0x10, 0x18], value.to_be_bytes().to_vec()].concat();
+        let mut s = load_cp(0x30, 0x3CF3_CF00);
+        s.extend(load_xf(0x3CF3_CF00));
+        s.extend(triangle());
+        s.extend(load_xf(0x3CF3_C000));
+        s.extend(triangle());
+        s.extend(load_cp(0x30, 0x3CF3_CF00));
+        s.extend(triangle());
+        s.extend(show());
+        gx.write(&s, mem, &mut Vec::new());
+        let frame = &frames.lock().unwrap()[0];
+        let first_coordinates: Vec<u8> = frame.vertices.chunks(VERTEX_SIZE).step_by(3).map(|v| v[std::mem::offset_of!(crate::vertex::Vertex, matrix) + 1]).collect();
+        assert_eq!(first_coordinates, [60, 0, 60]);
     }
 
     #[test]
