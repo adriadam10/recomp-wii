@@ -1,0 +1,455 @@
+//! Development aid: orders to the game, one a line, done one after another. From a named pipe while it runs, or from a file,
+//! after which it ends ([`start`]).
+//!
+//! The game then goes by steps (`wii_hw::steps`): time is counted in fields, 60 a second, whatever the host takes over
+//! them, and **between two orders the game stands still**. So an order never comes early or late, and the same orders are
+//! the same run, to the last byte of memory.
+//!
+//! - What step.rs reads: `AB` (`A 60`: held for so many fields), `0.5/0.7`, `=Ann`, `shake`...
+//! - `run FIELDS`: the game goes on alone. `until CLASS`: until there is an object of a class with that in its name
+//!   (scene.rs), two minutes at most; `while CLASS`, until there is none.
+//! - `when 8100442C 172 < 5 240`: until the number (a float) 172 bytes into what the pointer at 8100442C points to is under
+//!   5, or over it with `>`, but 240 fields at most.
+//! - The game's own ones ([`Own`]): what is pressed is worked out from the game's memory, as long as there is something to
+//!   press. `needs NAME`: what that one would press now, and for how many fields, for somebody else to do it.
+//! - `loop CLASS: ORDER, ORDER...`: those, over and over while there is an object of the class; `loop !CLASS: ...`, until there
+//!   is one.
+//! - `where`, `where PART`: the classes that have an object now, those with `Task` in their name or `PART`.
+//! - `second` and buttons or a place (`second A 60`, `second 0.5/0.7`): the same with a second player's remote, connected
+//!   from the first of them until `second gone`. `shaking on`, `shaking off`: the remote is shaken all along.
+//! - `shot PATH`: a picture of the game, as a PNG. `draws FOLDER`: what it is drawn with (draws.rs).
+//! - `peek 806A27D8 16`: so many bytes of the console's memory, in hexadecimal; `poke 806A27D8 00FF`: writes those. An
+//!   address may be `*810056C0+24`: 24 bytes into what the pointer at 810056C0 points to.
+//! - `keep 806A27D8 00FF`: writes those at each field from then on, for what the game sets and reads within a few of them;
+//!   `keep off`: no more.
+//! - `memory PATH`: the whole of it, 24 MiB from 0x80000000 and then 64 MiB from 0x90000000; `sum`: a number for it.
+//! - `real`: the real keyboard, mouse and gamepads play from then on, but still by steps: the game goes on only while an order
+//!   takes fields (`run`, `until`...), until one presses or points by itself. `controls`: what they hold now, as the game will
+//!   read it, and where they point. With both, a program outside can play a file of orders with real keys or a real gamepad.
+//! - `drawing on`, `drawing off`: every picture is drawn from then on, as fast as they go, to measure what drawing takes; or only
+//!   those that are looked at, as at first (and after a `shot`).
+//! - `free`: they play at the console's speed, and pictures are drawn. `exit`: the game ends.
+//! - `record PATH`: what the players do from then on is kept there (recording.rs), until `record off`; `replay PATH`: it is done
+//!   again, from the same place of the game, to its end. `free` and `record`, and a person's match can be tried as often as one likes.
+//!
+//! Only the pictures that are looked at are drawn, but for `free`. Each order is answered in the log by `ctl: done ORDER` or what is wrong with it. The idea of the pipe is FaceShip's
+//! `game/app/src/ctl.rs` (GPL-3.0), which has it from mkw-recomp (MIT).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod draws;
+mod order;
+mod recording;
+mod scene;
+mod step;
+
+use order::{Number, Order, Place, parse};
+pub use recording::through;
+pub use scene::program_ends_at;
+use step::Step;
+use std::hash::Hasher;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::time::{Duration, Instant};
+use wii_hw::gx::frame::{Command, Frame};
+use wii_runtime::Mem;
+
+/// Fields that buttons are held for, if the order does not say, and that pass before the next order.
+pub const MOMENT: u32 = 9;
+/// `until` and `while` give up after so many, and look every so many.
+const MOST_WAIT: u32 = 120 * 60;
+const LOOK_EVERY: u32 = 6;
+/// A picture is given up after so many fields without one.
+const MOST_SHOT: u32 = 600;
+/// One of the game's own orders lasts no longer than this.
+const MOST_OWN: u32 = 60 * 60;
+const FIELD: Duration = Duration::from_nanos(16_683_350);
+/// The console's date in these runs, in seconds since 2000: 1 January 2009.
+pub const DATE: u32 = 284_083_200;
+
+/// Buttons to press now (`wii_input::button`), the fields they are held for, and those that then go by without them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    pub buttons: u32,
+    pub held: u32,
+    pub after: u32,
+}
+
+/// An order only this game has, that plays a part of it which depends on what goes on there (to catch a ball): what to press now,
+/// from the console's memory, or none when it is over. It is asked again after each press.
+pub type Own = fn(Mem) -> Option<Press>;
+
+/// What the orders have to be told of the game.
+#[derive(Clone, Copy)]
+pub struct Game {
+    /// The number of the last picture the game finished.
+    pub picture: fn() -> u64,
+    /// The buttons it takes a remote's stick for, if it does.
+    pub stick: fn([f32; 2]) -> u32,
+    pub own: &'static [(&'static str, Own)],
+}
+
+/// An order that takes some fields.
+enum Doing {
+    /// The fields it goes on for, and those after it.
+    Play(Step, u32, u32),
+    Second(u32, u32),
+    Run(u32),
+    Until(String, bool, u32),
+    When(Number, u32),
+    Replay,
+    /// The fields the buttons are held for, those after them, and those that are left for the whole of it.
+    Own(Own, u32, u32, u32),
+    /// The pictures drawn before what is asked of the next ones (what they are made with may be of the ones before), if it
+    /// is not asked yet, and since which.
+    Look(Option<Ask>, u64, u32),
+}
+
+/// What is asked of a picture.
+enum Ask {
+    Shot(PathBuf),
+    Draws(PathBuf),
+}
+
+/// Pictures drawn before the one that is looked at.
+const BEFORE_LOOK: u64 = 4;
+
+/// Whether pictures are drawn: only those somebody looks at, as the rest would make the run wait for the graphics card.
+static DRAWN: AtomicBool = AtomicBool::new(true);
+
+/// Draws the pictures from now on, or not.
+fn draw(drawn: bool) {
+    DRAWN.store(drawn, Ordering::Relaxed);
+    wii_hw::set_unseen(!drawn);
+}
+
+/// The pictures of a test run, on their way to the window.
+#[derive(Default)]
+pub struct Pictures(draws::Watch);
+
+impl Pictures {
+    /// What is drawn of `frame`: nothing, if nobody looks at it.
+    pub fn through(&mut self, frame: &mut Frame) {
+        self.0.frame(frame);
+        if !DRAWN.load(Ordering::Relaxed) && !frame.commands.iter().any(|c| matches!(c, Command::ReadCopy(_))) {
+            // (Its textures are kept: a later picture has them for made. And what the game reads back is drawn for it.)
+            frame.commands.clear();
+        }
+    }
+}
+
+impl Doing {
+    /// One field of it: whether it is done.
+    fn field(&mut self, mem: Mem, picture: u64) -> Result<bool, String> {
+        /// Counts one, and whether there was none left.
+        fn over(left: &mut u32) -> bool {
+            *left = left.wrapping_sub(1);
+            *left == u32::MAX
+        }
+        Ok(match self {
+            Doing::Play(step, held, after) => {
+                if *held > 0 {
+                    *held -= 1;
+                    step.play();
+                    return Ok(false);
+                }
+                step.end();
+                over(after)
+            }
+            Doing::Second(held, after) => {
+                if *held > 0 {
+                    *held -= 1;
+                    return Ok(false);
+                }
+                wii_input::hold_second(0);
+                over(after)
+            }
+            Doing::Run(left) => over(left),
+            Doing::When(number, left) => number.is_so(mem) || over(left),
+            Doing::Replay => {
+                let over = recording::is_over();
+                if over {
+                    recording::stop().map_err(|e| e.to_string())?;
+                }
+                over
+            }
+            Doing::Own(own, held, after, left) => {
+                if over(left) {
+                    wii_input::hold(0);
+                    return Err(format!("there is still something to press after {MOST_OWN} fields"));
+                }
+                if *held > 0 {
+                    *held -= 1;
+                } else if *after > 0 {
+                    *after -= 1;
+                    wii_input::hold(0);
+                } else {
+                    let press = own(mem);
+                    wii_input::hold(press.map_or(0, |press| press.buttons));
+                    let Some(press) = press else { return Ok(true) };
+                    // (This field is one of them.)
+                    (*held, *after) = (press.held.saturating_sub(1), press.after);
+                }
+                false
+            }
+            Doing::Until(class, there, left) => {
+                if left.is_multiple_of(LOOK_EVERY) && scene::is_alive(mem, class) == *there {
+                    return Ok(true);
+                }
+                if over(left) {
+                    return Err(format!("{} object of a class {class} in {MOST_WAIT} fields", if *there { "no" } else { "still an" }));
+                }
+                false
+            }
+            Doing::Look(ask, since, left) => {
+                if over(left) {
+                    return Err("the game shows no picture".into());
+                }
+                if ask.is_some() && picture > *since + BEFORE_LOOK {
+                    *since = picture;
+                    match ask.take() {
+                        Some(Ask::Shot(path)) => wii_render::shoot(path),
+                        Some(Ask::Draws(folder)) => draws::ask(folder),
+                        None => {}
+                    }
+                }
+                let looked = ask.is_none() && picture > *since + 1;
+                draw(!looked);
+                looked
+            }
+        })
+    }
+}
+
+struct Orders {
+    lines: Receiver<String>,
+    doing: Option<(String, Doing)>,
+    shaking: bool,
+    /// What is written at each field, and where.
+    kept: Vec<(Place, Vec<u8>)>,
+    /// What is done over and over: the class, whether it is while there is an object of it (or while there is none), the
+    /// orders, and how many of them are done.
+    looped: Option<(String, bool, Vec<String>, usize)>,
+    /// The real controls play.
+    real: bool,
+    /// The game goes at the console's speed, and when the next field is due, by the host's clock.
+    free: Option<Instant>,
+    mem: Mem,
+    game: Game,
+}
+
+impl Orders {
+    /// Starts `order`: what it does for some fields, if it is not done at once.
+    fn start(&mut self, order: Order) -> Result<Option<Doing>, String> {
+        let mem = self.mem;
+        match order {
+            Order::Play(step, held) => {
+                if std::mem::take(&mut self.real) {
+                    step::take_over();
+                }
+                if self.free.take().is_some() {
+                    draw(false);
+                }
+                step.play();
+                let held = if step.lasts() { held } else { 0 };
+                return Ok(Some(Doing::Play(step, held, MOMENT)));
+            }
+            Order::Second(Step::Press(buttons), held) => {
+                wii_input::hold_second(buttons);
+                return Ok(Some(Doing::Second(held, MOMENT)));
+            }
+            Order::Second(step, _) => {
+                if let Step::Point(place) = step {
+                    wii_input::point_second(Some(place));
+                }
+                return Ok(Some(Doing::Run(MOMENT)));
+            }
+            Order::SecondGone => wii_input::leave_second(),
+            Order::Shaking(on) => self.shaking = on,
+            Order::Drawing(on) => draw(on),
+            Order::Run(fields) => return Ok(Some(Doing::Run(fields))),
+            Order::Loop(class, there, orders) => self.looped = Some((class, there, orders, 0)),
+            Order::When(number, fields) => return Ok(Some(Doing::When(number, fields))),
+            Order::Own(which) => return Ok(Some(Doing::Own(self.game.own[which].1, 0, 0, MOST_OWN))),
+            Order::Needs(which) => match self.game.own[which].1(mem) {
+                Some(press) => eprintln!("ctl: read needs {} {} {}", step::names(press.buttons), press.held, press.after),
+                None => eprintln!("ctl: read needs over"),
+            },
+            Order::Until(class, there) => return Ok(Some(Doing::Until(class, there, MOST_WAIT))),
+            Order::Where(part) => {
+                for (class, count) in scene::alive(mem, &part) {
+                    eprintln!("ctl: alive {class} {count}");
+                }
+            }
+            Order::Peek(place, length) => {
+                let address = place.address(mem).ok_or(NOWHERE)?;
+                let bytes: Vec<_> = mem.read_bytes(address, length).iter().map(|byte| format!("{byte:02X}")).collect();
+                eprintln!("ctl: read {address:08X} {}", bytes.join(" "));
+            }
+            Order::Poke(place, bytes) => mem.write_bytes(place.address(mem).ok_or(NOWHERE)?, &bytes),
+            Order::Keep(Some(what)) => self.kept.push(what),
+            Order::Keep(None) => self.kept.clear(),
+            Order::Shot(path) => return Ok(Some(Doing::Look(Some(Ask::Shot(path)), (self.game.picture)(), MOST_SHOT))),
+            Order::Draws(folder) => return Ok(Some(Doing::Look(Some(Ask::Draws(folder)), (self.game.picture)(), MOST_SHOT))),
+            Order::Memory(path) => std::fs::write(path, memory(mem).concat()).map_err(|e| e.to_string())?,
+            Order::Sum => {
+                let mut sum = std::hash::DefaultHasher::new();
+                memory(mem).iter().for_each(|bank| sum.write(bank));
+                eprintln!("ctl: read sum {:016x}", sum.finish());
+            }
+            Order::Real => self.let_play(),
+            Order::Record(Some(path)) => recording::record(&path).map_err(|e| e.to_string())?,
+            Order::Record(None) => recording::stop().map_err(|e| e.to_string())?,
+            Order::Replay(path) => {
+                recording::replay(&path)?;
+                return Ok(Some(Doing::Replay));
+            }
+            Order::Controls => {
+                let remote = wii_input::sample();
+                let place = remote.pointer.map_or("away".into(), |[x, y]| format!("{:.3}/{:.3}", (x + 1.0) / 2.0, (y + 1.0) / 2.0));
+                eprintln!("ctl: read controls {} {place}", step::names(remote.buttons | (self.game.stick)(remote.stick)));
+            }
+            Order::Free => {
+                self.let_play();
+                draw(true);
+                self.free = Some(Instant::now());
+            }
+            // (The game goes on meanwhile: it may be in the middle of a save.)
+            Order::Exit => {
+                std::thread::spawn(|| {
+                    wii_hw::finish_saving();
+                    wii_render::exit(0);
+                });
+                return Ok(Some(Doing::Run(u32::MAX - 1)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The player's own controls play from now on.
+    fn let_play(&mut self) {
+        wii_input::free();
+        self.real = true;
+    }
+
+    /// The next order: waits for it here, and the game with it, unless the game goes at the console's speed.
+    fn next(&mut self) -> Option<String> {
+        if let Some((class, there, orders, done)) = &mut self.looped {
+            let at = *done % orders.len();
+            if at != 0 || scene::is_alive(self.mem, class) == *there {
+                *done += 1;
+                return Some(orders[at].clone());
+            }
+            eprintln!("ctl: looped {} times, until there was {} {class}", *done / orders.len(), if *there { "no" } else { "a" });
+            self.looped = None;
+        }
+        if self.free.is_none() {
+            // (No more of them: the file is over.)
+            return Some(self.lines.recv().unwrap_or_else(|_| "exit".into()));
+        }
+        match self.lines.try_recv() {
+            Ok(line) => Some(line),
+            Err(TryRecvError::Disconnected) => Some("exit".into()),
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Before each field of the game, on its thread.
+    fn field(&mut self, number: u64) {
+        if number == 0 {
+            step::take_over();
+            draw(false);
+        }
+        if let Some(due) = &mut self.free {
+            let now = Instant::now();
+            std::thread::sleep(due.saturating_duration_since(now));
+            *due = now.max(*due + FIELD);
+        }
+        if self.shaking {
+            wii_input::tap_shake();
+        }
+        for (place, bytes) in &self.kept {
+            if let Some(address) = place.address(self.mem) {
+                self.mem.write_bytes(address, bytes);
+            }
+        }
+        loop {
+            if let Some((line, doing)) = &mut self.doing {
+                match doing.field(self.mem, (self.game.picture)()) {
+                    Ok(false) => return,
+                    Ok(true) => eprintln!("ctl: done {line} (field {number})"),
+                    Err(e) => eprintln!("ctl: failed {line} (field {number}): {e}"),
+                }
+                self.doing = None;
+            }
+            let Some(line) = self.next() else { return };
+            let line = line.trim().to_string();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let own: Vec<&str> = self.game.own.iter().map(|(name, _)| *name).collect();
+            let started = parse(&line, &own).ok_or_else(|| "not an order (see recomp-wii's crates/orders)".to_string()).and_then(|order| self.start(order));
+            match started {
+                Ok(Some(doing)) => self.doing = Some((line, doing)),
+                Ok(None) => eprintln!("ctl: done {line} (field {number})"),
+                Err(e) => eprintln!("ctl: failed {line} (field {number}): {e}"),
+            }
+        }
+    }
+}
+
+/// Why a place cannot be read or written.
+const NOWHERE: &str = "the pointer points nowhere now";
+
+fn memory(mem: Mem) -> [Vec<u8>; 2] {
+    [mem.read_bytes(0x8000_0000, 24 << 20), mem.read_bytes(0x9000_0000, 64 << 20)]
+}
+
+/// The orders of the pipe or file at `path`, for the game to go by: to be called before the console is set up, and after
+/// [`program_ends_at`]. The game's pictures are to go through [`Pictures::through`], and its controllers through [`through`].
+pub fn start(path: &Path, mem: Mem, game: Game) -> std::io::Result<()> {
+    // (Open for writing too, a pipe does not end when whoever wrote to it leaves.)
+    let pipe = !std::fs::metadata(path)?.is_file();
+    let source: Box<dyn Read + Send> = Box::new(std::fs::OpenOptions::new().read(true).write(pipe).open(path)?);
+    eprintln!("ctl: reading orders from {}", path.display());
+    let (sender, lines) = sync_channel(1024);
+    std::thread::Builder::new().name("ctl".into()).spawn(move || {
+        for line in BufReader::new(source).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    })?;
+    DRAWN.store(false, Ordering::Relaxed);
+    let mut orders = Orders { lines, doing: None, shaking: false, kept: Vec::new(), looped: None, real: false, free: None, mem, game };
+    wii_hw::steps::by_field(DATE, Box::new(move |number| orders.field(number)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wii_input::button;
+
+    #[test]
+    fn a_number_is_waited_for_but_not_for_ever() {
+        let mem = Mem::new();
+        mem.w32(0x8100_0000, 0x8100_0100);
+        mem.w32(0x8100_0104, 18.6f32.to_bits());
+        let waits = |limit| {
+            let mut doing = Doing::When(Number { pointer: 0x8100_0000, offset: 4, under: true, limit }, 3);
+            std::iter::from_fn(|| (!doing.field(mem, 0).unwrap()).then_some(())).count()
+        };
+        assert_eq!((waits(20.0), waits(5.0)), (0, 3));
+    }
+
+    #[test]
+    fn a_button_is_held_for_its_fields_and_let_go_before_the_next_order() {
+        let mem = Mem::new();
+        let mut doing = Doing::Play(Step::Press(button::A), 3, 2);
+        let fields = std::iter::from_fn(|| (!doing.field(mem, 0).unwrap()).then_some(())).count();
+        assert_eq!(fields, 5);
+    }
+}

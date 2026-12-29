@@ -24,6 +24,7 @@ There is no processor emulation, neither an interpreter nor a JIT, and nothing o
 | `input`, `settings`, `xr`, `sdl` | Keyboard, mouse, gamepads and real Wii Remotes; the player's settings; VR; SDL 3 |
 | `look`, `formats`, `assets`, `j3d` | FaceShip's menu, and readers for the files it is drawn with |
 | `game` | What the port says of its game: title, versions, window class |
+| `orders` | Test runs: the game goes by its own fields and takes orders from a file or a pipe, with the same result each time |
 | `perf`, `presence` | Measurements for the overlay; Discord |
 
 Linux and Windows are what is tested. FaceShip's code for macOS and Android is kept, and not compiled here.

@@ -1,0 +1,13 @@
+[package]
+name = "wii-orders"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Test runs: the game goes by its own fields and takes orders from a file or a pipe, the same each time to the last byte"
+
+[dependencies]
+wii-hw = { path = "../hw" }
+wii-input = { path = "../input" }
+wii-render = { path = "../render" }
+wii-runtime = { path = "../runtime" }
+wii-settings = { path = "../settings" }
