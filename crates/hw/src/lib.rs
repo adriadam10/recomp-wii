@@ -32,6 +32,7 @@ use wii_runtime::cpu::{TIMEBASE_HZ, install_idle_hook, install_poll_hook, instal
 use wii_runtime::{Cpu, Mem};
 use sched::Sched;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use timers::{Event, Timers};
@@ -152,12 +153,26 @@ pub(crate) fn machine() -> &'static Machine {
     MACHINE.get().expect("machine is installed")
 }
 
+/// The registers that say how the processor is set up (HID0, HID2, HID4 and L2CR), one of each for every guest thread:
+/// each runs with a [`Cpu`] of its own, and the game's OS does not carry these from one to another.
+///
+/// The film decoder (THP) of a thread looks in HID2 for the locked cache that another turned on, and gives up without it.
+static SETUP: [(u32, AtomicU32); 4] = [(1008, AtomicU32::new(0)), (920, AtomicU32::new(0)), (1011, AtomicU32::new(0)), (1017, AtomicU32::new(0))];
+
+fn setup_register(spr: u32, write: Option<u32>) -> Option<u32> {
+    let (_, register) = SETUP.iter().find(|(number, _)| *number == spr)?;
+    if let Some(value) = write {
+        register.store(value, Ordering::Relaxed);
+    }
+    Some(register.load(Ordering::Relaxed))
+}
+
 /// Special-purpose registers with behavior: the decrementer counts down in time-base ticks and
-/// interrupts when it passes zero.
+/// interrupts when it passes zero. And those that all threads share.
 fn spr_hook(_cpu: &mut Cpu, spr: u32, write: Option<u32>) -> Option<u32> {
     const DEC: u32 = 22;
     if spr != DEC {
-        return None;
+        return setup_register(spr, write);
     }
     let m = machine();
     let mut dec = m.decrementer.lock().unwrap();
@@ -597,6 +612,15 @@ pub fn run_main_thread(entry: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_thread_turns_on_in_the_processor_another_reads() {
+        const LOCKED_CACHE: u32 = 0x1000_0000;
+        std::thread::spawn(|| setup_register(920, Some(LOCKED_CACHE))).join().unwrap();
+        assert_eq!(setup_register(920, None), Some(LOCKED_CACHE));
+        // Those that each thread has its own of are left to it: the graphics quantization registers, SRR0.
+        assert_eq!((setup_register(912, None), setup_register(26, Some(1))), (None, None));
+    }
 
     #[test]
     fn a_mods_save_is_copied_whole_from_the_players_and_never_over_one_it_has() {
