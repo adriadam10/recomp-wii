@@ -53,7 +53,7 @@ def textures(folder: str) -> dict[Key, dict[str, str]]:
     """Every texture there: its file in each palette."""
     found: dict[Key, dict[str, str]] = {}
     for file in sorted(glob.glob(f"{folder}/**/*.png", recursive=True)):
-        if said := split(Path(file).stem):
+        if "$" not in Path(file).stem and (said := split(Path(file).stem)):  # (`$`: what `named` left)
             found.setdefault(said[0], {}).setdefault(said[1], file)
     return found
 
@@ -194,18 +194,22 @@ def boxes(args: argparse.Namespace) -> None:
         button, where, *more = words
         if where.startswith("="):
             x, y, w, h = map(int, where[1:].split(","))
+            if min(x, y) < 0 or min(w, h) < 1 or x + w > size(key)[0] or y + h > size(key)[1]:
+                sys.exit(f"{key[1][:6]}: not on its {key[0]} texels: {line}")
         else:
             px, py = map(int, where.split(","))
             piece = label[py, px]
             if piece == 0:
                 near = label[max(0, py - 12) : py + 13, max(0, px - 12) : px + 13]
                 if not near.any():
-                    sys.exit(f"{key[1][:4]}: nothing at {where}")
+                    sys.exit(f"{key[1][:6]}: nothing at {where}")
                 piece = np.bincount(near[near > 0]).argmax()
             x, y, w, h = (int(v) for v in stats[piece][:4])
             x, y, w, h = x - room, y - room, w + 2 * room, h + 2 * room
         left, top, (width, height) = max(0, x), max(0, y), size(key)
         spots.append((button, left, top, min(width, x + w) - left, min(height, y + h) - top, *more))
+    for key in (key for key, spots in out.items() if not spots):
+        print(f"{key[1][:6]}: no button under it, so it is left out")
     write_list(args.list, found, out)
 
 
@@ -272,6 +276,8 @@ def language(args: argparse.Namespace) -> None:
                 if len(left) == len(spots):
                     print(f"{args.hand}: nothing to take: {line}")
                 spots[:] = left
+            elif len(words) < 6 or not all(w.isdigit() for w in words[2:6]):
+                sys.exit(f"{args.hand}: neither HASH BUTTON X Y W H nor HASH take BUTTON X Y: {line}")
             else:
                 spots.append((words[1], *map(int, words[2:6]), *words[6:]))
     write_list(args.out, theirs, out)
@@ -280,20 +286,27 @@ def language(args: argparse.Namespace) -> None:
 def named(args: argparse.Namespace) -> None:
     found = textures(args.folder)
     Path(args.out).mkdir(parents=True, exist_ok=True)
-    for key, spots in read_list(args.list).items():
-        if key not in found:
-            print(f"{' '.join(key)}: not in {args.folder}")
+    listed = read_list(args.list)
+    for line in Path(args.list).read_text().splitlines():
+        if len(words := line.split("#")[0].split()) != 1:
+            continue
+        key, palette = split(words[0])
+        if key not in found or palette not in ("$", *found[key]):
+            print(f"{words[0]}: not in {args.folder}")
             continue
 
-        def shown(file: str, spots=spots) -> float:
+        def shown(file: str, spots=listed[key]) -> float:
             texels, total = rgba(file), 0.0
             for _, *numbers in spots:
                 x, y, w, h = map(int, numbers[:4])
                 piece = texels[y : y + h, x : x + w]
-                total += min(piece[..., :3].std(), 70) - 150 * abs((piece[..., 3] > 110).mean() - 0.75)
+                solid = piece[..., 3] > 110
+                detail = piece[..., :3][solid].std(axis=0).mean() if solid.any() else 0  # (a flat colour has none, however bright)
+                total += min(detail, 70) - 150 * abs(solid.mean() - 0.75)
             return total
 
-        Image.open(max(found[key].values(), key=shown)).save(Path(args.out) / f"{name(key, found[key])}.png")
+        best = max(found[key].values(), key=shown) if palette == "$" else found[key][palette]
+        Image.open(best).save(Path(args.out) / f"{words[0]}.png")
     print(args.out)
 
 

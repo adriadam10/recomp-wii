@@ -1,6 +1,7 @@
 //! What a port's list of buttons makes of its game's textures: `cargo run --example buttons -- LIST FOLDER OUT`.
 //!
-//! FOLDER has them as PNGs, each with its name (wii-formats' example `textures`, or `WII_DUMP_TEXTURES`). OUT gets one picture for
+//! FOLDER has them as PNGs, each with the name it has in LIST: what `tools/buttons.py named` leaves, from those of wii-formats' example
+//! `textures` or of `WII_DUMP_TEXTURES`, which have no `$` for a palette. OUT gets one picture for
 //! each texture of the list: the game's, with the boxes of the list, and then with the buttons of an Xbox pad, a PlayStation one,
 //! a Switch one and the keyboard. It is game data: it never goes to a repository.
 
