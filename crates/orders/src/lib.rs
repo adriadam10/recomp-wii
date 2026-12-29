@@ -8,19 +8,22 @@
 //! - What step.rs reads: `AB` (`A 60`: held for so many fields), `0.5/0.7`, `=Ann`, `shake`...
 //! - `run FIELDS`: the game goes on alone. `until CLASS`: until there is an object of a class with that in its name
 //!   (scene.rs), two minutes at most; `while CLASS`, until there is none. Here and below, a class is also whatever the game's
-//!   port knows by a name ([`Game::there`]): a module of its code, a keyboard on the screen.
+//!   port knows by a name ([`Game::there`]): a module of its code, a keyboard on the screen. If it does not come, the orders
+//!   written after it are skipped, but for a `shot`, which shows where the game is, and `exit`.
 //! - `when 8100442C 172 < 5 240`: until the number (a float) 172 bytes into what the pointer at 8100442C points to is under
 //!   5, or over it with `>`, but 240 fields at most.
 //! - The game's own ones ([`Own`]): what is pressed is worked out from the game's memory, as long as there is something to
 //!   press. `needs NAME`: what that one would press now, and for how many fields, for somebody else to do it.
 //! - `loop CLASS: ORDER, ORDER...`: those, over and over while there is an object of the class; `loop !CLASS: ...`, until there
-//!   is one.
+//!   is one. Half an hour of the game at most, and then as `until`.
 //! - `where`, `where PART`: the classes that have an object now, those with `Task` in their name or `PART`, how many each has,
 //!   and where the first ones are.
 //! - `hold B`: that is held from then on, whatever is done meanwhile (`shake`, a `shot`...), until another `hold`, or `hold off`.
 //! - `second` and any of those but typing (`second A 60`, `second 0.5/0.7`, `second hold B`): the same with a second player's
 //!   remote, connected from the first of them until `second gone`. `shaking on`, `shaking off`: the remote is shaken all along.
-//! - `shot PATH`: a picture of the game, as a PNG. `draws FOLDER`: what it is drawn with (draws.rs).
+//! - `shot PATH`: a picture of the game, as a PNG. `draws FOLDER`: what it is drawn with (draws.rs). `frame PATH`: the graphics
+//!   commands of a picture and the memory they read, as a FIFO log (.dff) that Dolphin plays, to see how it draws the same;
+//!   `play FILE PATH`: such a frame drawn by the renderer, as a PNG, in a second. What it reads is written over the game's memory.
 //! - `peek 806A27D8 16`: so many bytes of the console's memory, in hexadecimal; `poke 806A27D8 00FF`: writes those. An
 //!   address may be `*810056C0+24`: 24 bytes into what the pointer at 810056C0 points to.
 //! - `keep 806A27D8 00FF`: writes those at each field from then on, for what the game sets and reads within a few of them;
@@ -52,10 +55,11 @@ pub use recording::through;
 pub use scene::program_ends_at;
 use step::Step;
 use std::hash::Hasher;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 use wii_hw::gx::frame::{Command, Frame};
 use wii_runtime::{Mem, clock};
@@ -65,6 +69,10 @@ pub const MOMENT: u32 = 9;
 /// `until` and `while` give up after so many, and look every so many.
 const MOST_WAIT: u32 = 120 * 60;
 const LOOK_EVERY: u32 = 6;
+/// `loop` gives up after so many: half an hour, as one goes round for a whole match.
+const MOST_LOOP: u64 = 30 * 60 * 60;
+/// Orders written together come one right after another: with nothing for so long, what follows a failed wait is over.
+const TOGETHER: Duration = Duration::from_millis(100);
 /// A picture is given up after so many fields without one.
 const MOST_SHOT: u32 = 600;
 /// One of the game's own orders lasts no longer than this.
@@ -154,10 +162,33 @@ impl Pictures {
     /// What is drawn of `frame`: nothing, if nobody looks at it.
     pub fn through(&mut self, frame: &mut Frame) {
         self.0.frame(frame);
+        leave_out(frame);
         if !DRAWN.load(Ordering::Relaxed) && !frame.commands.iter().any(|c| matches!(c, Command::ReadCopy(_))) {
             // (Its textures are kept: a later picture has them for made. And what the game reads back is drawn for it.)
             frame.commands.clear();
         }
+    }
+}
+
+/// `WII_LEAVE_OUT=264,270-300`: those draws of each picture are not made, by the numbers `draws` gives them, to find the one that
+/// draws what is wrong.
+fn leave_out(frame: &mut Frame) {
+    static OUT: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+    let out = OUT.get_or_init(|| {
+        let text = std::env::var("WII_LEAVE_OUT").unwrap_or_default();
+        let range = |part: &str| {
+            let (from, to) = part.split_once('-').unwrap_or((part, part));
+            Some((from.trim().parse().ok()?, to.trim().parse().ok()?))
+        };
+        text.split(',').filter_map(range).collect()
+    });
+    let mut number = 0;
+    if !out.is_empty() {
+        frame.commands.retain(|command| {
+            let Command::Draw(_) = command else { return true };
+            number += 1;
+            !out.iter().any(|&(from, to)| (from..=to).contains(&(number - 1)))
+        });
     }
 }
 
@@ -244,8 +275,10 @@ struct Orders {
     /// What is written at each field, and where.
     kept: Vec<(Place, Vec<u8>)>,
     /// What is done over and over: the class, whether it is while there is an object of it (or while there is none), the
-    /// orders, and how many of them are done.
-    looped: Option<(String, bool, Vec<String>, usize)>,
+    /// orders, and how many of them are done; and the field it began at.
+    looped: Option<(String, bool, Vec<String>, usize, Option<u64>)>,
+    /// What was waited for did not come: the orders written after it were for a place the game is not in.
+    lost: bool,
     /// The real controls play.
     real: bool,
     /// The game goes at the console's speed, and when the next field is due, by the host's clock.
@@ -286,7 +319,7 @@ impl Orders {
                 draw(on);
             }
             Order::Run(fields) => return Ok(Some(Doing::Run(fields))),
-            Order::Loop(class, there, orders) => self.looped = Some((class, there, orders, 0)),
+            Order::Loop(class, there, orders) => self.looped = Some((class, there, orders, 0, None)),
             Order::When(number, fields) => return Ok(Some(Doing::When(number, fields))),
             Order::Own(which) => return Ok(Some(Doing::Own(self.game.own[which].1, 0, 0, MOST_OWN))),
             Order::Needs(which) => match self.game.own[which].1(mem) {
@@ -312,6 +345,23 @@ impl Orders {
             Order::Keep(Some(what)) => self.kept.push(what),
             Order::Keep(None) => self.kept.clear(),
             Order::Shot(path) => return Ok(Some(Doing::Look(Some(Ask::Shot(path)), (self.game.picture)(), MOST_SHOT))),
+            Order::Frame(path) => {
+                wii_hw::gx::record::ask(path);
+                return Ok(Some(Doing::Run(4)));
+            }
+            Order::PlayFrame(file, picture) => {
+                let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+                let recording = wii_hw::gx::record::Recording::load(&bytes).ok_or("not a recorded frame")?;
+                draw(true);
+                // (Three times: what the frame reads of the one before, a copy it makes later, is there from the second on.)
+                for n in 0..3 {
+                    if n == 2 {
+                        wii_render::shoot_picture(picture.clone(), (self.game.picture)() + 1);
+                    }
+                    wii_hw::play_recording(&recording);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
             Order::Draws(folder) => return Ok(Some(Doing::Look(Some(Ask::Draws(folder)), (self.game.picture)(), MOST_SHOT))),
             Order::Memory(path) => std::fs::write(path, memory(mem).concat()).map_err(|e| e.to_string())?,
             Order::Sum => {
@@ -356,15 +406,38 @@ impl Orders {
     }
 
     /// The next order: waits for it here, and the game with it, unless the game goes at the console's speed.
-    fn next(&mut self) -> Option<String> {
-        if let Some((class, there, orders, done)) = &mut self.looped {
+    fn next(&mut self, number: u64) -> Option<String> {
+        if let Some((class, there, orders, done, since)) = &mut self.looped {
             let at = *done % orders.len();
-            if at != 0 || self.game.has(self.mem, class) == *there {
+            let goes_on = at != 0 || self.game.has(self.mem, class) == *there;
+            let over = number.saturating_sub(*since.get_or_insert(number)) > MOST_LOOP;
+            if goes_on && !over {
                 *done += 1;
                 return Some(orders[at].clone());
             }
-            eprintln!("ctl: looped {} times, until there was {} {class}", *done / orders.len(), if *there { "no" } else { "a" });
+            let (times, end) = (*done / orders.len(), if *there { "no" } else { "a" });
+            if goes_on {
+                eprintln!("ctl: failed loop (field {number}): {times} times in {MOST_LOOP} fields, and there is never {end} {class}");
+                self.lost = true;
+            } else {
+                eprintln!("ctl: looped {times} times, until there was {end} {class}");
+            }
             self.looped = None;
+        }
+        if std::mem::take(&mut self.lost) {
+            // (The pictures are still taken: they show where the game is.)
+            loop {
+                match self.lines.recv_timeout(TOGETHER) {
+                    Ok(line) if line.trim() == "exit" || line.trim_start().starts_with("shot ") => {
+                        self.lost = true;
+                        return Some(line);
+                    }
+                    Ok(line) if line.trim().is_empty() || line.starts_with('#') => {}
+                    Ok(line) => eprintln!("ctl: skipped {}", line.trim()),
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return Some("exit".into()),
+                }
+            }
         }
         if self.free.is_none() {
             // (No more of them: the file is over.)
@@ -406,11 +479,14 @@ impl Orders {
                 match doing.field(self.mem, &self.game) {
                     Ok(false) => return,
                     Ok(true) => eprintln!("ctl: done {line} (field {number})"),
-                    Err(e) => eprintln!("ctl: failed {line} (field {number}): {e}"),
+                    Err(e) => {
+                        eprintln!("ctl: failed {line} (field {number}): {e}");
+                        self.lost |= matches!(doing, Doing::Until(..));
+                    }
                 }
                 self.doing = None;
             }
-            let Some(line) = self.next() else { return };
+            let Some(line) = self.next(number) else { return };
             let line = line.trim().to_string();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -449,7 +525,7 @@ pub fn start(path: &Path, mem: Mem, game: Game) -> std::io::Result<()> {
         }
     })?;
     DRAWN.store(false, Ordering::Relaxed);
-    let mut orders = Orders { lines, doing: None, shaking: false, kept: Vec::new(), looped: None, real: false, free: None, mem, game };
+    let mut orders = Orders { lines, doing: None, shaking: false, kept: Vec::new(), looped: None, lost: false, real: false, free: None, mem, game };
     wii_hw::steps::by_field(DATE, Box::new(move |number| orders.field(number)));
     Ok(())
 }
@@ -466,6 +542,28 @@ mod tests {
         let mem = Mem::new();
         let waits = |name: &str, there| Doing::Until(name.into(), there, LOOK_EVERY).field(mem, &GAME);
         assert_eq!((waits("TITLE", true), waits("TITLE", false), waits("MENU", true), waits("MENU", false)), (Ok(true), Ok(false), Ok(false), Ok(true)));
+    }
+
+    fn told(lines: &[&str]) -> Orders {
+        let (sender, receiver) = sync_channel(16);
+        lines.iter().for_each(|line| sender.send((*line).to_string()).unwrap());
+        Orders { lines: receiver, doing: None, shaking: false, kept: Vec::new(), looped: None, lost: false, real: false, free: None, mem: Mem::new(), game: GAME }
+    }
+
+    #[test]
+    fn a_loop_whose_end_never_comes_is_given_up() {
+        let mut orders = told(&["A 3", "shot x.png", "run 5"]);
+        orders.looped = Some(("MENU".into(), false, vec!["A".into()], 0, None));
+        assert_eq!((orders.next(10), orders.next(10 + MOST_LOOP)), (Some("A".into()), Some("A".into())));
+        // What came after it was for the menu; the picture shows where the game is.
+        assert_eq!((orders.next(11 + MOST_LOOP), orders.next(11 + MOST_LOOP)), (Some("shot x.png".into()), Some("exit".into())));
+    }
+
+    #[test]
+    fn a_loop_ends_when_what_it_waits_for_is_there() {
+        let mut orders = told(&["A 3"]);
+        orders.looped = Some(("TITLE".into(), false, vec!["B".into()], 0, None));
+        assert_eq!(orders.next(1), Some("A 3".into()));
     }
 
     #[test]

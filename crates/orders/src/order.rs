@@ -27,6 +27,8 @@ pub enum Order {
     Keep(Option<(Place, Vec<u8>)>),
     Shot(PathBuf),
     Draws(PathBuf),
+    Frame(PathBuf),
+    PlayFrame(PathBuf, PathBuf),
     Memory(PathBuf),
     Sum,
     Real,
@@ -53,12 +55,12 @@ impl Place {
         }
     }
 
-    /// `806A27D8`, or `*810056C0+24`.
+    /// `806A27D8`, `*810056C0+24`, or `*810056C0` for its first byte.
     fn parse(word: &str) -> Option<Place> {
         let address = |digits| u32::from_str_radix(digits, 16).ok();
         Some(match word.strip_prefix('*') {
             Some(through) => {
-                let (pointer, offset) = through.split_once('+')?;
+                let (pointer, offset) = through.split_once('+').unwrap_or((through, "0"));
                 Place::Through(address(pointer)?, offset.parse().ok()?)
             }
             None => Place::Address(address(word)?),
@@ -158,6 +160,11 @@ pub fn parse(line: &str, own: &[&str]) -> Option<Order> {
         ("keep", _) => Order::Keep(Some(written()?)),
         ("shot", path) if !path.is_empty() => Order::Shot(path.into()),
         ("draws", folder) if !folder.is_empty() => Order::Draws(folder.into()),
+        ("frame", path) if !path.is_empty() => Order::Frame(path.into()),
+        ("play", _) => {
+            let (file, picture) = rest.split_once(' ')?;
+            Order::PlayFrame(file.into(), picture.into())
+        }
         ("memory", path) if !path.is_empty() => Order::Memory(path.into()),
         ("sum", "") => Order::Sum,
         ("real", "") => Order::Real,
@@ -203,8 +210,9 @@ mod tests {
         assert_eq!((parse("where"), parse("where Bb::")), (Some(Order::Where("Task".into())), Some(Order::Where("Bb::".into()))));
         let place = Place::Address(0x8000_1000);
         assert_eq!((parse("peek 80001000 4"), parse("poke 80001000 00fF")), (Some(Order::Peek(place, 4)), Some(Order::Poke(place, vec![0, 0xFF]))));
+        assert_eq!(parse("peek *80001000 4"), Some(Order::Peek(Place::Through(0x8000_1000, 0), 4)));
         assert_eq!((parse("keep *80001000+24 01"), parse("keep off")), (Some(Order::Keep(Some((Place::Through(0x8000_1000, 24), vec![1])))), Some(Order::Keep(None))));
-        assert_eq!((parse("peek 80001000"), parse("poke 80001000 0"), parse("poke x 00"), parse("peek *80001000 4")), (None, None, None, None));
+        assert_eq!((parse("peek 80001000"), parse("poke 80001000 0"), parse("poke x 00")), (None, None, None));
         assert_eq!((parse("real"), parse("controls"), parse("real 3")), (Some(Order::Real), Some(Order::Controls), None));
         assert_eq!((parse("record /tmp/a"), parse("record off"), parse("replay")), (Some(Order::Record(Some("/tmp/a".into()))), Some(Order::Record(None)), None));
         assert_eq!(parse("shot /tmp/a b.png"), Some(Order::Shot("/tmp/a b.png".into())));
