@@ -1778,7 +1778,8 @@ impl CommandStream {
             self.next_copy += 1;
             COPY_ID | self.next_copy
         });
-        if self.copies_to_ram != CopiesToRam::Never {
+        // (With the renderer given up, nothing would ever take the marks' place for a texture that reads them.)
+        if self.copies_to_ram != CopiesToRam::Never && self.readback_failures < READBACK_TRIES {
             let row = texture::level_size(texture_format, width, 1) / 32;
             mark_copied(mem, address, size, row, self.bp[bp::COPY_STRIDE] & 0x3FF, id);
         }
@@ -2317,6 +2318,10 @@ mod tests {
         s.extend(textured_triangle(address, texture::format::I4, 64, 32));
         gx.write(&s, mem, &mut markers);
         assert_eq!((gx.readback_failures, gx.frame_number), (READBACK_TRIES, 4));
+        // Nor is a copy marked any more: the marks would be drawn.
+        mem.write_bytes(address, &[0; 2048]);
+        gx.write(&copy(address, 64, 32, A8), mem, &mut markers);
+        assert!(mem.bytes(address, 2048).unwrap().iter().all(|&b| b == 0));
     }
 
     #[test]
