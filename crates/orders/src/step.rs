@@ -91,7 +91,7 @@ impl Step {
     }
 }
 
-const NAMES: [(char, u32); 10] = [
+const NAMES: [(char, u32); 12] = [
     ('u', button::UP),
     ('d', button::DOWN),
     ('l', button::LEFT),
@@ -102,6 +102,8 @@ const NAMES: [(char, u32); 10] = [
     ('2', button::TWO),
     ('+', button::PLUS),
     ('-', button::MINUS),
+    ('Z', button::Z),
+    ('C', button::C),
 ];
 
 fn named(name: char) -> Option<u32> {
@@ -130,8 +132,8 @@ mod tests {
 
     #[test]
     fn steps_are_read_as_written() {
-        assert_eq!(Step::parse("AB"), Some(Step::Press(button::A | button::B)));
+        assert_eq!((Step::parse("AB"), Step::parse("Z")), (Some(Step::Press(button::A | button::B)), Some(Step::Press(button::Z))));
         assert_eq!((Step::parse("0.5/1"), Step::parse("=Ann")), (Some(Step::Point([0.0, 1.0])), Some(Step::Text("Ann".into()))));
-        assert_eq!((Step::parse("lean1/-0.5"), Step::parse("lean"), Step::parse("C")), (Some(Step::Lean([1.0, -0.5])), None, None));
+        assert_eq!((Step::parse("lean1/-0.5"), Step::parse("lean"), Step::parse("Q")), (Some(Step::Lean([1.0, -0.5])), None, None));
     }
 }

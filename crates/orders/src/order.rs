@@ -208,7 +208,7 @@ mod tests {
         assert_eq!((parse("real"), parse("controls"), parse("real 3")), (Some(Order::Real), Some(Order::Controls), None));
         assert_eq!((parse("record /tmp/a"), parse("record off"), parse("replay")), (Some(Order::Record(Some("/tmp/a".into()))), Some(Order::Record(None)), None));
         assert_eq!(parse("shot /tmp/a b.png"), Some(Order::Shot("/tmp/a b.png".into())));
-        assert_eq!((parse("run"), parse("run -1"), parse("C"), parse("")), (None, None, None, None));
+        assert_eq!((parse("run"), parse("run -1"), parse("Q"), parse("")), (None, None, None, None));
     }
     #[test]
     fn what_a_pointer_points_to_is_nowhere_while_it_points_nowhere() {
