@@ -6,4 +6,4 @@ license.workspace = true
 description = "Compiles the renderer's WGSL shaders to the SPIR-V the renderer embeds"
 
 [dependencies]
-naga = { version = "30", features = ["wgsl-in", "spv-out"] }
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
